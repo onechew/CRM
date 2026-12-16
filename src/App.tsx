@@ -88,6 +88,7 @@ type CRMData = {
   templates: MessageTemplate[];
   notice: string;
   demoDay?: string;
+  demoCleared?: boolean;
 };
 
 type StoredCRMData = Omit<CRMData, "version" | "followUps"> & {
@@ -416,6 +417,7 @@ function sanitizeCRM(raw: unknown): CRMData {
     templates: templates.length ? templates : initialData.templates,
     notice: typeof parsed.notice === "string" ? parsed.notice : "",
     demoDay: typeof parsed.demoDay === "string" ? parsed.demoDay : undefined,
+    demoCleared: parsed.demoCleared === true,
   };
 }
 
@@ -492,6 +494,7 @@ function useCRM() {
       const saved = localStorage.getItem(STORE_KEY);
       if (!saved) return makeDemo(initialData);
       const d = sanitizeCRM(JSON.parse(saved));
+      if (!d.contacts.length && !d.followUps.length && !d.demoCleared) return makeDemo(d);
       return d.demoDay && d.demoDay !== todayISO() ? makeDemo(d) : d;
     } catch {
       return makeDemo(initialData);
@@ -2237,7 +2240,7 @@ function Shell() {
             label={t("Clear sample data")}
             question={t("Remove all sample contacts and follow ups and start with your own?")}
             yes={t("Clear all")}
-            onYes={() => setData((d) => ({ ...d, contacts: [], followUps: [], demoDay: undefined }))}
+            onYes={() => setData((d) => ({ ...d, contacts: [], followUps: [], demoDay: undefined, demoCleared: true }))}
           />
         </div>
       )}
