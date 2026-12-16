@@ -171,32 +171,8 @@ const fmtClock = (now: Date) =>
     .replace(/\s?a\.?m\.?/i, " AM")
     .replace(/\s?p\.?m\.?/i, " PM");
 
-function useWeather() {
-  const [w, setW] = useState<{ temp: number; code: number } | null>(null);
-  useEffect(() => {
-    const controller = new AbortController();
-    fetch(
-      "https://api.open-meteo.com/v1/forecast?latitude=43.6532&longitude=-79.3832&current=temperature_2m,weather_code&timezone=America%2FToronto",
-      { signal: controller.signal },
-    )
-      .then((r) => (r.ok ? r.json() : Promise.reject()))
-      .then((j) => {
-        const temp = j?.current?.temperature_2m;
-        const code = j?.current?.weather_code;
-        if (typeof temp === "number" && typeof code === "number") setW({ temp: Math.round(temp), code });
-      })
-      .catch(() => setW(null));
-    return () => controller.abort();
-  }, []);
-  return w;
-}
-
-const weatherWord = (code: number) =>
-  code <= 1 ? t("Clear") : code <= 3 ? t("Cloudy") : code <= 67 ? t("Rain") : t("Snow");
-
 function Clock() {
   const [now, setNow] = useState(() => new Date());
-  const weather = useWeather();
   useEffect(() => {
     const id = window.setInterval(() => setNow(new Date()), 1000);
     return () => window.clearInterval(id);
@@ -206,12 +182,6 @@ function Clock() {
       <span className="tc-place">
         <Icon name="pin" />
         {t("Toronto")}
-        {weather && (
-          <span>
-            {" "}
-            · {weather.temp}°C {weatherWord(weather.code)}
-          </span>
-        )}
       </span>
       <span className="tc-date">{fmtToday(now)}</span>
       <span className="tc-time">{fmtClock(now)}</span>

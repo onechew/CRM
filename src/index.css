@@ -1807,7 +1807,7 @@ input, textarea, select { font-size: 15px; font-weight: 400; line-height: 1.5; }
 button.on, .filters button, .region-filter button { font-size: 14px; }
 .brand { display: flex; align-items: baseline; gap: 14px; }
 .brand a { color: #fff; text-decoration: none; font-size: 18px; font-weight: 700; }
-.brand a.brand2 { font-weight: 500; color: rgba(255,255,255,.6); }
+.brand a.brand2 { font-weight: 700; color: rgba(255,255,255,.72); }
 .brand a:hover { color: #fff; }
 @media (min-width: 1001px) { .sched { grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); } .daysplit { grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr); } }
 @media (min-width: 1001px) { .sched { grid-template-columns: minmax(0, 1.08fr) minmax(0, 1.3fr); } .daysplit { grid-template-columns: minmax(0, 0.62fr) minmax(0, 1.3fr); } .rowsel { padding: 15px 16px; } }
