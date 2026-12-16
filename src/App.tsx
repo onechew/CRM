@@ -1,7 +1,35 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { HashRouter, NavLink, Route, Routes, useNavigate, useParams } from "react-router-dom";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { HashRouter, Link, NavLink, Route, Routes, useNavigate, useParams } from "react-router-dom";
 
-type Channel = "email" | "sms";
+import { ZH } from "./zh";
+
+/* ---------- Language ---------- */
+
+type Lang = "en" | "zh";
+const HAS_ZH = Object.keys(ZH).length > 0;
+let currentLang: Lang = "en";
+const LANG_KEY = "crm-lang";
+const readLang = (): Lang => {
+  if (!HAS_ZH) return "en";
+  try {
+    const saved = localStorage.getItem(LANG_KEY);
+    if (saved === "en" || saved === "zh") return saved;
+  } catch {
+    /* ignore */
+  }
+  return "zh";
+};
+currentLang = readLang();
+const locale = () => (currentLang === "zh" ? "zh-TW" : "en-CA");
+function t(key: string, vars?: Record<string, string | number>) {
+  let out = currentLang === "zh" ? (ZH[key] ?? key) : key;
+  if (vars) for (const [k, v] of Object.entries(vars)) out = out.replace(`{${k}}`, String(v));
+  return out;
+}
+
+/* ---------- Types (same shape as before, so saved data keeps working) ---------- */
+
+type Channel = "email" | "sms" | "call";
 type Region = "CA" | "US";
 
 type Contact = {
@@ -12,6 +40,9 @@ type Contact = {
   phone: string;
   email: string;
   region: Region;
+  city: string;
+  buildingUse: string;
+  size: string;
   notes: string;
   replied: boolean;
   createdAt: string;
@@ -35,7 +66,7 @@ type LegacyFollowUp = Omit<FollowUp, "channel"> & { channel: Channel | "call" };
 
 type MessageTemplate = {
   id: string;
-  channel: "email" | "sms";
+  channel: Channel;
   name: string;
   subject: string;
   body: string;
@@ -63,113 +94,203 @@ type StoredCRMData = Omit<CRMData, "version" | "followUps"> & {
   followUps: LegacyFollowUp[];
 };
 
-const TORONTO_TIME_ZONE = "America/Toronto";
+/* ---------- Dates (Toronto time) ---------- */
 
-const getTorontoParts = (date = new Date()) => {
+const TZ = "America/Toronto";
+
+const torontoParts = (date = new Date()) => {
   const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: TORONTO_TIME_ZONE,
+    timeZone: TZ,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
   }).formatToParts(date);
-  const value = (type: Intl.DateTimeFormatPartTypes) =>
-    parts.find((part) => part.type === type)?.value ?? "";
-  return {
-    year: value("year"),
-    month: value("month"),
-    day: value("day"),
-    hour: value("hour"),
-    minute: value("minute"),
-  };
+  const v = (t: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === t)?.value ?? "";
+  return { year: v("year"), month: v("month"), day: v("day") };
 };
 
 const todayISO = () => {
-  const { year, month, day } = getTorontoParts();
-  return `${year}-${month}-${day}`;
+  const p = torontoParts();
+  return `${p.year}-${p.month}-${p.day}`;
 };
 
-const addDays = (date: string, days: number) => {
-  const [year, month, day] = date.split("-").map(Number);
-  const value = new Date(Date.UTC(year, month - 1, day + days, 12));
-  return value.toISOString().slice(0, 10);
+const toUTC = (iso: string) => {
+  const [y, m, d] = iso.split("-").map(Number);
+  return Date.UTC(y, m - 1, d, 12);
+};
+
+const addDays = (iso: string, days: number) =>
+  new Date(toUTC(iso) + days * 86400000).toISOString().slice(0, 10);
+
+const diffDays = (a: string, b: string) => Math.round((toUTC(a) - toUTC(b)) / 86400000);
+
+const zhDate = (date: Date, tz: string, withYear: boolean) => {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz,
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+  }).formatToParts(date);
+  const v = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  return `${withYear ? `${v("year")}年` : ""}${Number(v("month"))}月${Number(v("day"))}日`;
+};
+
+const fmtDate = (iso: string) => {
+  const sameYear = iso.slice(0, 4) === todayISO().slice(0, 4);
+  const date = new Date(toUTC(iso));
+  if (currentLang === "zh") return zhDate(date, "UTC", !sameYear);
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "UTC",
+    ...(sameYear ? {} : { year: "numeric" }),
+    month: "short",
+    day: "numeric",
+  }).format(date);
+};
+
+const fmtToday = (now: Date) =>
+  currentLang === "zh"
+    ? zhDate(now, TZ, true)
+    : new Intl.DateTimeFormat("en-CA", {
+        timeZone: TZ,
+        year: "numeric",
+        month: "short",
+        day: "numeric",
+      }).format(now);
+
+const fmtClock = (now: Date) =>
+  new Intl.DateTimeFormat("en-US", {
+    timeZone: TZ,
+    hour: "numeric",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: true,
+  })
+    .format(now)
+    .replace(/\s?a\.?m\.?/i, " AM")
+    .replace(/\s?p\.?m\.?/i, " PM");
+
+function useWeather() {
+  const [w, setW] = useState<{ temp: number; code: number } | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch(
+      "https://api.open-meteo.com/v1/forecast?latitude=43.6532&longitude=-79.3832&current=temperature_2m,weather_code&timezone=America%2FToronto",
+      { signal: controller.signal },
+    )
+      .then((r) => (r.ok ? r.json() : Promise.reject()))
+      .then((j) => {
+        const temp = j?.current?.temperature_2m;
+        const code = j?.current?.weather_code;
+        if (typeof temp === "number" && typeof code === "number") setW({ temp: Math.round(temp), code });
+      })
+      .catch(() => setW(null));
+    return () => controller.abort();
+  }, []);
+  return w;
+}
+
+const weatherWord = (code: number) =>
+  code <= 1 ? t("Clear") : code <= 3 ? t("Cloudy") : code <= 67 ? t("Rain") : t("Snow");
+
+function Clock() {
+  const [now, setNow] = useState(() => new Date());
+  const weather = useWeather();
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(new Date()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+  return (
+    <div className="topclock">
+      <span className="tc-place">
+        <Icon name="pin" />
+        {t("Toronto")}
+        {weather && (
+          <span>
+            {" "}
+            · {weather.temp}°C {weatherWord(weather.code)}
+          </span>
+        )}
+      </span>
+      <span className="tc-date">{fmtToday(now)}</span>
+      <span className="tc-time">{fmtClock(now)}</span>
+    </div>
+  );
+}
+
+const dueLabel = (iso: string) => {
+  const d = diffDays(iso, todayISO());
+  if (d === 0) return t("Today");
+  if (d === 1) return t("Tomorrow");
+  if (d === -1) return t("Yesterday");
+  if (d < 0) return t("{n} days overdue", { n: -d });
+  if (d < 7) return fmtDate(iso);
+  return fmtDate(iso);
 };
 
 const padTime = (time: string) => {
-  const [hour = "0", minute = "00"] = time.split(":");
-  return `${String(Number(hour) || 0).padStart(2, "0")}:${String(Number(minute) || 0).padStart(2, "0")}`;
+  const [h = "0", m = "00"] = time.split(":");
+  return `${String(Number(h) || 0).padStart(2, "0")}:${String(Number(m) || 0).padStart(2, "0")}`;
 };
 
-const defaultDueTime = () => {
-  const current = getTorontoParts();
-  const future = getTorontoParts(new Date(Date.now() + 60 * 60 * 1000));
-  if (
-    `${future.year}-${future.month}-${future.day}` !==
-    `${current.year}-${current.month}-${current.day}`
-  )
-    return "23:59";
-  return padTime(`${future.hour}:${future.minute}`);
+/* ---------- Helpers ---------- */
+
+const uid = () => crypto.randomUUID();
+const isRegion = (v: unknown): v is Region => v === "CA" || v === "US";
+const isChannel = (v: unknown): v is Channel => v === "email" || v === "sms" || v === "call";
+const isValidEmail = (e: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e.trim());
+const websiteHref = (s: string) => (/^https?:\/\//i.test(s.trim()) ? s.trim() : `https://${s.trim()}`);
+const fullName = (c: Contact) => `${c.firstName} ${c.lastName}`.trim() || t("Unnamed");
+
+const mailHref = (to: string, subject: string, body: string) =>
+  `mailto:${encodeURIComponent(to.trim())}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+
+const pad2 = (n: number) => String(n).padStart(2, "0");
+const icsStamp = (iso: string, time: string) => `${iso.replace(/-/g, "")}T${time.replace(":", "").slice(0, 4)}00`;
+const gcalHref = (title: string, iso: string, time: string) => {
+  const a = icsStamp(iso, time);
+  const [h, m] = time.split(":").map(Number);
+  const end = icsStamp(iso, `${pad2((h + (m >= 30 ? 1 : 0)) % 24)}:${pad2((m + 30) % 60)}`);
+  return `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(title)}&dates=${a}/${end}&ctz=America/Toronto`;
 };
-
-const isPastToronto = (date: string, time: string, at = new Date()) => {
-  const now = getTorontoParts(at);
-  const currentKey = `${now.year}-${now.month}-${now.day}T${padTime(`${now.hour}:${now.minute}`)}`;
-  return `${date}T${padTime(time)}` < currentKey;
+const downloadIcs = (items: { id: string; title: string; date: string; time: string }[]) => {
+  const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Future Buildings CRM//EN"];
+  items.forEach((i) => {
+    const [h, m] = i.time.split(":").map(Number);
+    const end = icsStamp(i.date, `${pad2((h + (m >= 30 ? 1 : 0)) % 24)}:${pad2((m + 30) % 60)}`);
+    lines.push("BEGIN:VEVENT", `UID:${i.id}@future-buildings-crm`, `DTSTAMP:${icsStamp(todayISO(), "00:00")}`, `DTSTART;TZID=America/Toronto:${icsStamp(i.date, i.time)}`, `DTEND;TZID=America/Toronto:${end}`, `SUMMARY:${i.title.replace(/[,;\n]/g, " ")}`, "BEGIN:VALARM", "TRIGGER:-PT10M", "ACTION:DISPLAY", `DESCRIPTION:${i.title.replace(/[,;\n]/g, " ")}`, "END:VALARM", "END:VEVENT");
+  });
+  lines.push("END:VCALENDAR");
+  const url = URL.createObjectURL(new Blob([lines.join("\r\n")], { type: "text/calendar" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "follow-ups.ics";
+  a.click();
+  URL.revokeObjectURL(url);
 };
-
-/** Keeps overdue labels fresh without a backend or paid messaging APIs. */
-function useNowTick(intervalMs = 30000) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const tick = () => setNow(Date.now());
-    const id = window.setInterval(tick, intervalMs);
-    const onFocus = () => tick();
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") tick();
-    };
-    window.addEventListener("focus", onFocus);
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      window.clearInterval(id);
-      window.removeEventListener("focus", onFocus);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [intervalMs]);
-  return now;
-}
-
-const draftActionLabel = (channel: Channel) =>
-  channel === "sms" ? "Open SMS draft" : "Open email draft";
-const DRAFT_ONLY_NOTE =
-  "Reminders only. Messages are never sent automatically. Open a draft in your phone or email app.";
-
+const telHref = (phone: string) => `tel:${phone.replace(/[^\d+]/g, "")}`;
 const smsHref = (phone: string, body: string) => {
   const digits = phone.replace(/[^\d+]/g, "");
-  const queryPrefix = /iPad|iPhone|iPod/.test(navigator.userAgent) ? "&" : "?";
-  return `sms:${digits}${queryPrefix}body=${encodeURIComponent(body)}`;
+  const sep = /iPad|iPhone|iPod/.test(navigator.userAgent) ? "&" : "?";
+  return `sms:${digits}${sep}body=${encodeURIComponent(body)}`;
 };
 
 const copyText = async (value: string) => {
   try {
     await navigator.clipboard.writeText(value);
-  } catch {
-    // Clipboard can fail outside a secure context or without permission.
-  }
-};
-
-const isValidEmail = (email: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
-const websiteHref = (site: string) =>
-  /^https?:\/\//i.test(site.trim()) ? site.trim() : `https://${site.trim()}`;
-const isValidWebsite = (site: string) => {
-  try {
-    const url = new URL(websiteHref(site));
-    return Boolean(url.hostname.includes("."));
+    return true;
   } catch {
     return false;
   }
 };
+
+const fill = (text: string, c: Contact, owner: CRMData["owner"]) =>
+  text
+    .replace(/\[First name\]/gi, c.firstName || "there")
+    .replace(/\[Last name\]/gi, c.lastName)
+    .replace(/\[Company\]/gi, c.company || "your company")
+    .replace(/\[My name\]/gi, owner.name);
+
+/* ---------- Data ---------- */
 
 const initialData: CRMData = {
   version: 4,
@@ -205,9 +326,6 @@ const initialData: CRMData = {
 
 const DEMO_CONTACT_ID = "example-contact";
 
-const isRegion = (value: unknown): value is Region => value === "CA" || value === "US";
-const isChannel = (value: unknown): value is Channel => value === "email" || value === "sms";
-
 function sanitizeCRM(raw: unknown): CRMData {
   if (!raw || typeof raw !== "object") return initialData;
   const parsed = raw as StoredCRMData;
@@ -216,57 +334,60 @@ function sanitizeCRM(raw: unknown): CRMData {
     ...(parsed.owner && typeof parsed.owner === "object" ? parsed.owner : {}),
   };
   const contacts = (Array.isArray(parsed.contacts) ? parsed.contacts : [])
-    .filter((contact) => contact && typeof contact === "object" && contact.id !== DEMO_CONTACT_ID)
-    .map((contact) => ({
-      id: String(contact.id || crypto.randomUUID()),
-      firstName: String(contact.firstName ?? ""),
-      lastName: String(contact.lastName ?? ""),
-      company: String(contact.company ?? ""),
-      phone: String(contact.phone ?? ""),
-      email: String(contact.email ?? ""),
-      region: isRegion(contact.region) ? contact.region : ("CA" as Region),
-      notes: String(contact.notes ?? ""),
-      replied: Boolean(contact.replied),
-      createdAt: String(contact.createdAt ?? new Date().toISOString()),
-      updatedAt: String(contact.updatedAt ?? new Date().toISOString()),
-      history: (Array.isArray(contact.history) ? contact.history : []).map((entry) => ({
-        id: String(entry?.id || crypto.randomUUID()),
-        date: String(entry?.date || todayISO()),
-        text: String(entry?.text ?? ""),
+    .filter((c) => c && typeof c === "object" && c.id !== DEMO_CONTACT_ID)
+    .map((c) => ({
+      id: String(c.id || uid()),
+      firstName: String(c.firstName ?? ""),
+      lastName: String(c.lastName ?? ""),
+      company: String(c.company ?? ""),
+      phone: String(c.phone ?? ""),
+      email: String(c.email ?? ""),
+      region: isRegion(c.region) ? c.region : ("CA" as Region),
+      city: String((c as Partial<Contact>).city ?? ""),
+      buildingUse: String((c as Partial<Contact>).buildingUse ?? ""),
+      size: String((c as Partial<Contact>).size ?? ""),
+      notes: String(c.notes ?? ""),
+      replied: Boolean(c.replied),
+      createdAt: String(c.createdAt ?? new Date().toISOString()),
+      updatedAt: String(c.updatedAt ?? new Date().toISOString()),
+      history: (Array.isArray(c.history) ? c.history : []).map((e) => ({
+        id: String(e?.id || uid()),
+        date: String(e?.date || todayISO()),
+        text: String(e?.text ?? ""),
       })),
     }));
-  const contactIds = new Set(contacts.map((contact) => contact.id));
+  const ids = new Set(contacts.map((c) => c.id));
   const followUps = (Array.isArray(parsed.followUps) ? parsed.followUps : [])
     .filter(
-      (item): item is FollowUp =>
-        Boolean(item) &&
-        typeof item === "object" &&
-        item.contactId !== DEMO_CONTACT_ID &&
-        isChannel(item.channel) &&
-        contactIds.has(String(item.contactId)),
+      (f): f is FollowUp =>
+        Boolean(f) &&
+        typeof f === "object" &&
+        f.contactId !== DEMO_CONTACT_ID &&
+        isChannel(f.channel) &&
+        ids.has(String(f.contactId)),
     )
-    .map((item) => ({
-      id: String(item.id || crypto.randomUUID()),
-      contactId: String(item.contactId),
-      channel: item.channel,
-      date: String(item.date || todayISO()),
-      time: padTime(String(item.time || "09:30")),
+    .map((f) => ({
+      id: String(f.id || uid()),
+      contactId: String(f.contactId),
+      channel: f.channel,
+      date: String(f.date || todayISO()),
+      time: padTime(String(f.time || "09:30")),
       status:
-        item.status === "done" || item.status === "cancelled" || item.status === "pending"
-          ? item.status
+        f.status === "done" || f.status === "cancelled" || f.status === "pending"
+          ? f.status
           : ("pending" as const),
-      subject: String(item.subject ?? ""),
-      draft: String(item.draft ?? ""),
-      sequenceId: item.sequenceId ? String(item.sequenceId) : undefined,
+      subject: String(f.subject ?? ""),
+      draft: String(f.draft ?? ""),
+      sequenceId: f.sequenceId ? String(f.sequenceId) : undefined,
     }));
   const templates = (Array.isArray(parsed.templates) ? parsed.templates : initialData.templates)
-    .filter((item) => item && typeof item === "object" && isChannel(item.channel))
-    .map((item) => ({
-      id: String(item.id || crypto.randomUUID()),
-      channel: item.channel,
-      name: String(item.name ?? ""),
-      subject: String(item.subject ?? ""),
-      body: String(item.body ?? ""),
+    .filter((t) => t && typeof t === "object" && isChannel(t.channel))
+    .map((t) => ({
+      id: String(t.id || uid()),
+      channel: t.channel,
+      name: String(t.name ?? ""),
+      subject: String(t.subject ?? ""),
+      body: String(t.body ?? ""),
     }));
   return {
     version: 4,
@@ -286,2304 +407,1693 @@ function sanitizeCRM(raw: unknown): CRMData {
   };
 }
 
+const STORE_KEY = "future-buildings-crm-v2";
+
 function useCRM() {
   const [data, setData] = useState<CRMData>(() => {
     try {
-      const saved = localStorage.getItem("future-buildings-crm-v2");
-      if (!saved) return initialData;
-      return sanitizeCRM(JSON.parse(saved));
+      const saved = localStorage.getItem(STORE_KEY);
+      return saved ? sanitizeCRM(JSON.parse(saved)) : initialData;
     } catch {
       return initialData;
     }
   });
-
   useEffect(() => {
     try {
-      localStorage.setItem("future-buildings-crm-v2", JSON.stringify(data));
+      localStorage.setItem(STORE_KEY, JSON.stringify(data));
     } catch {
-      // Quota or private-mode write failures should not crash the UI.
+      /* storage full or blocked */
     }
   }, [data]);
-
   return [data, setData] as const;
 }
 
-type IconName =
-  | "home"
-  | "contacts"
-  | "calendar"
-  | "template"
-  | "user"
-  | "search"
-  | "plus"
-  | "mail"
-  | "phone"
-  | "message"
-  | "check"
-  | "x"
-  | "copy"
-  | "arrow"
-  | "chevronLeft"
-  | "chevronRight"
-  | "weatherSun"
-  | "weatherCloud"
-  | "weatherRain"
-  | "weatherSnow"
-  | "building"
-  | "location"
-  | "edit";
-
-const iconPaths: Record<IconName, ReactNode> = {
-  home: (
-    <>
-      <path d="m3 11 9-8 9 8" />
-      <path d="M5 10v10h14V10" />
-      <path d="M9 20v-6h6v6" />
-    </>
-  ),
-  contacts: (
-    <>
-      <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
-      <circle cx="9" cy="7" r="4" />
-      <path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" />
-    </>
-  ),
-  calendar: (
-    <>
-      <rect x="3" y="5" width="18" height="16" rx="2" />
-      <path d="M16 3v4M8 3v4M3 11h18" />
-    </>
-  ),
-  template: (
-    <>
-      <path d="M4 4h16v16H4zM8 9h8M8 13h8M8 17h5" />
-    </>
-  ),
-  user: (
-    <>
-      <circle cx="12" cy="8" r="4" />
-      <path d="M4 21a8 8 0 0 1 16 0" />
-    </>
-  ),
-  search: (
-    <>
-      <circle cx="11" cy="11" r="7" />
-      <path d="m20 20-4-4" />
-    </>
-  ),
-  plus: <path d="M12 5v14M5 12h14" />,
-  mail: (
-    <>
-      <rect x="3" y="5" width="18" height="14" rx="2" />
-      <path d="m3 7 9 6 9-6" />
-    </>
-  ),
-  phone: (
-    <path d="M22 16.9v3a2 2 0 0 1-2.2 2A19.8 19.8 0 0 1 3 5.2 2 2 0 0 1 5 3h3a2 2 0 0 1 2 1.7c.1 1 .4 2 .7 2.8a2 2 0 0 1-.5 2.1L9 10.8a16 16 0 0 0 4.2 4.2l1.2-1.2a2 2 0 0 1 2.1-.5c.9.3 1.8.6 2.8.7a2 2 0 0 1 1.7 2Z" />
-  ),
-  message: <path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4Z" />,
-  check: <path d="m5 12 4 4L19 6" />,
-  x: <path d="m6 6 12 12M18 6 6 18" />,
-  copy: (
-    <>
-      <rect x="8" y="8" width="12" height="12" rx="2" />
-      <path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" />
-    </>
-  ),
-  arrow: (
-    <>
-      <path d="M5 12h14M13 6l6 6-6 6" />
-    </>
-  ),
-  chevronLeft: <path d="m15 18-6-6 6-6" />,
-  chevronRight: <path d="m9 18 6-6-6-6" />,
-  weatherSun: (
-    <>
-      <circle cx="12" cy="12" r="4" />
-      <path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.66 6.34l1.41-1.41" />
-    </>
-  ),
-  weatherCloud: <path d="M17.5 19H7a5 5 0 1 1 1.3-9.83A6 6 0 0 1 20 11a4 4 0 0 1-2.5 8Z" />,
-  weatherRain: (
-    <>
-      <path d="M17.5 16H7a5 5 0 1 1 1.3-9.83A6 6 0 0 1 20 8a4 4 0 0 1-2.5 8Z" />
-      <path d="m8 20-1 2M13 20l-1 2M18 20l-1 2" />
-    </>
-  ),
-  weatherSnow: (
-    <>
-      <path d="M17.5 15H7a5 5 0 1 1 1.3-9.83A6 6 0 0 1 20 7a4 4 0 0 1-2.5 8Z" />
-      <path d="M8 19h.01M13 21h.01M18 19h.01" />
-    </>
-  ),
-  building: (
-    <>
-      <path d="M4 21V8l8-5 8 5v13" />
-      <path d="M8 21v-5h8v5M8 10h.01M12 10h.01M16 10h.01M8 13h.01M12 13h.01M16 13h.01M2 21h20" />
-    </>
-  ),
-  location: (
-    <>
-      <path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z" />
-      <circle cx="12" cy="10" r="2.5" />
-    </>
-  ),
-  edit: (
-    <>
-      <path d="M12 20h9" />
-      <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z" />
-    </>
-  ),
+type CRM = {
+  data: CRMData;
+  setData: React.Dispatch<React.SetStateAction<CRMData>>;
 };
 
-function Icon({ name, size = 18 }: { name: IconName; size?: number }) {
+const emailTemplates = (d: CRMData) => d.templates.filter((t) => t.channel === "email");
+
+const makeFollowUp = (
+  contact: Contact,
+  date: string,
+  tpl: MessageTemplate | undefined,
+  owner: CRMData["owner"],
+): FollowUp => ({
+  id: uid(),
+  contactId: contact.id,
+  channel: tpl?.channel ?? "email",
+  date,
+  time: "09:00",
+  status: "pending",
+  subject: tpl ? fill(tpl.subject, contact, owner) : "",
+  draft: tpl ? fill(tpl.body, contact, owner) : "",
+});
+
+
+const ICONS: Record<string, string> = {
+  today: "M5 12.5l4.5 4.5L19 7.5",
+  contacts: "M16 19v-1.5a3.5 3.5 0 0 0-3.5-3.5h-4A3.5 3.5 0 0 0 5 17.5V19M10.5 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19 19v-1.5a3.5 3.5 0 0 0-2.5-3.35M14.5 5.2a3 3 0 0 1 0 5.6",
+  templates: "M4 7.5A1.5 1.5 0 0 1 5.5 6h13A1.5 1.5 0 0 1 20 7.5v9a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 16.5v-9zM4.5 7.5l7.5 5.5 7.5-5.5",
+  pin: "M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11zM12 12.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z",
+  schedule: "M5 7.5A1.5 1.5 0 0 1 6.5 6h11A1.5 1.5 0 0 1 19 7.5v10a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 17.5v-10zM5 10.5h14M9 4v3M15 4v3",
+  profile: "M12 12a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM5 19.5a7 7 0 0 1 14 0",
+};
+
+function Icon({ name }: { name: keyof typeof ICONS }) {
   return (
-    <svg
-      aria-hidden="true"
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.8"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      {iconPaths[name]}
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={ICONS[name]} />
     </svg>
   );
 }
 
-function AppShell({
-  data,
-  setData,
-}: {
-  data: CRMData;
-  setData: React.Dispatch<React.SetStateAction<CRMData>>;
-}) {
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(
-    () => localStorage.getItem("crm-sidebar-collapsed") === "true",
-  );
-  useEffect(() => {
-    localStorage.setItem("crm-sidebar-collapsed", String(sidebarCollapsed));
-  }, [sidebarCollapsed]);
-  const nav = [
-    ["/", "Today", "home"],
-    ["/contacts", "Contacts", "contacts"],
-    ["/schedule", "Schedule", "calendar"],
-    ["/templates", "Templates", "template"],
-  ] as const;
+/* ---------- Small UI pieces ---------- */
 
+function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
   return (
-    <div className={`app-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
-      <aside className="sidebar">
-        <NavLink to="/" className="brand" aria-label="Future Buildings CRM home">
-          <span className="brand-mark">
-            <Icon name="building" size={23} />
-          </span>
-          <span className="brand-copy">
-            <strong>{data.owner.company}</strong>
-            <small>{data.owner.site.replace(/^https?:\/\//, "").replace(/\/$/, "")}</small>
-          </span>
-        </NavLink>
-        <nav aria-label="Main navigation">
-          {nav.map(([to, label, icon]) => (
-            <NavLink
-              key={to}
-              to={to}
-              end={to === "/"}
-              title={sidebarCollapsed ? label : undefined}
-              className={({ isActive }) => (isActive ? "nav-link active" : "nav-link")}
-            >
-              <Icon name={icon} />
-              <span className="nav-label">{label}</span>
-            </NavLink>
-          ))}
-        </nav>
-        <button
-          className="sidebar-toggle"
-          onClick={() => setSidebarCollapsed((value) => !value)}
-          aria-label={sidebarCollapsed ? "Expand navigation" : "Collapse navigation"}
-          title={sidebarCollapsed ? "Expand navigation" : "Collapse navigation"}
-        >
-          <Icon name={sidebarCollapsed ? "chevronRight" : "chevronLeft"} />
+    <div className="scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="sheet" role="dialog" aria-modal="true" aria-label={title}>
+        <div className="sheet-head">
+          <h2>{title}</h2>
+          <button className="icon-btn" onClick={onClose} aria-label={t("Close")}>
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+              <path d="M6 6l12 12M18 6L6 18" />
+            </svg>
+          </button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+const WHEN_OPTIONS: { label: string; days: number }[] = [
+  { label: "Tomorrow", days: 1 },
+  { label: "3 days", days: 3 },
+  { label: "1 week", days: 7 },
+];
+
+function popStyle(el: HTMLElement | null, w: number, up: boolean): CSSProperties {
+  if (!el) return {};
+  const r = el.getBoundingClientRect();
+  const left = Math.max(8, Math.min(r.left, window.innerWidth - w - 12));
+  const need = 360;
+  if (!up && r.bottom + need > window.innerHeight && r.top > need) up = true;
+  else if (up && r.top < need && window.innerHeight - r.bottom > need) up = false;
+  return up
+    ? { position: "fixed", left, right: "auto", top: "auto", bottom: window.innerHeight - r.top + 6, width: w }
+    : { position: "fixed", left, right: "auto", bottom: "auto", top: r.bottom + 6, width: w };
+}
+
+function MiniCal({ onPick, chosen }: { onPick: (days: number) => void; chosen?: number | null }) {
+  const today = todayISO();
+  const [cur, setCur] = useState(() => ({ y: Number(today.slice(0, 4)), m: Number(today.slice(5, 7)) - 1 }));
+  const first = new Date(Date.UTC(cur.y, cur.m, 1)).getUTCDay();
+  const dim = new Date(Date.UTC(cur.y, cur.m + 1, 0)).getUTCDate();
+  const cells = Array.from({ length: Math.ceil((first + dim) / 7) * 7 }, (_, i) => (i - first + 1 >= 1 && i - first + 1 <= dim ? i - first + 1 : 0));
+  const go = (d: number) => setCur((c) => { const x = new Date(Date.UTC(c.y, c.m + d, 1)); return { y: x.getUTCFullYear(), m: x.getUTCMonth() }; });
+  return (
+    <>
+      <div className="mc-head">
+        <button type="button" onClick={() => go(-1)} aria-label="Previous month">‹</button>
+        <span>{monthLabel(cur.y, cur.m)}</span>
+        <button type="button" onClick={() => go(1)} aria-label="Next month">›</button>
+      </div>
+      <div className="mc-grid">
+        {(currentLang === "zh" ? WEEKDAYS_ZH : WEEKDAYS_EN).map((w) => (
+          <span key={w} className="mc-wd">{w}</span>
+        ))}
+        {cells.map((n, i) => {
+          if (!n) return <span key={i} />;
+          const iso = isoOf(cur.y, cur.m, n);
+          return (
+            <button type="button" key={i} disabled={iso < today} className={`${iso === today ? "today" : ""} ${chosen != null && iso === addDays(today, chosen) ? "chosen" : ""}`} onClick={() => onPick(Math.max(0, diffDays(iso, today)))}>
+              {n}
+            </button>
+          );
+        })}
+      </div>
+    </>
+  );
+}
+
+function usePopover() {
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    const close = () => setOpen(false);
+    window.addEventListener("click", close);
+    return () => window.removeEventListener("click", close);
+  }, [open]);
+  return [open, setOpen] as const;
+}
+
+function DateChip({ onPick, on }: { onPick: (days: number) => void; on?: boolean }) {
+  const [openCal, setOpenCal] = usePopover();
+  const ref = useRef<HTMLSpanElement>(null);
+  return (
+    <span className="datechip-wrap" ref={ref} onClick={(e) => e.stopPropagation()}>
+      <button type="button" className={`chip date-icon ${on ? "on" : ""}`} aria-label={t("Pick a date")} title={t("Pick a date")} onClick={() => setOpenCal((v) => !v)}>
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3.5" y="5" width="17" height="15" rx="2" /><path d="M3.5 10h17M8 3v4M16 3v4" /></svg>
+      </button>
+      {openCal && (
+        <div className="minical" style={popStyle(ref.current, 262, false)}>
+          <MiniCal onPick={(d) => { onPick(d); setOpenCal(false); }} />
+        </div>
+      )}
+    </span>
+  );
+}
+
+function ChangeDate({ onPick, label, down, plain }: { onPick: (days: number) => void; label?: string; down?: boolean; plain?: boolean }) {
+  const [open, setOpen] = usePopover();
+  const [chosen, setChosen] = useState<number | null>(null);
+  const ref = useRef<HTMLSpanElement>(null);
+  return (
+    <span className="datechip-wrap" ref={ref} onClick={(e) => e.stopPropagation()}>
+      <button type="button" className={plain ? "btn soft" : "btn soft sm"} onClick={() => { setChosen(null); setOpen((v) => !v); }}>
+        {label ?? t("Change date")}
+      </button>
+      {open && (
+        <div className={`minical ${down ? "" : "up"}`} style={popStyle(ref.current, 262, !down)}>
+          <div className="mc-quick">
+            {WHEN_OPTIONS.map((o) => (
+              <button type="button" key={o.days} className={chosen === o.days ? "on" : ""} onClick={() => setChosen(o.days)}>
+                {t(o.label)}
+              </button>
+            ))}
+          </div>
+          <MiniCal chosen={chosen} onPick={setChosen} />
+          <div className="mc-foot">
+            <span>{chosen != null ? fmtDate(addDays(todayISO(), chosen)) : ""}</span>
+            <button type="button" className="btn sm" disabled={chosen == null} onClick={() => { if (chosen != null) onPick(chosen); setOpen(false); }}>
+              {t("Confirm")}
+            </button>
+          </div>
+        </div>
+      )}
+    </span>
+  );
+}
+
+function Confirm({ label, question, yes, onYes, down, plain }: { label: string; question: string; yes: string; onYes: () => void; down?: boolean; plain?: boolean }) {
+  const [open, setOpen] = usePopover();
+  const ref = useRef<HTMLSpanElement>(null);
+  return (
+    <span className="datechip-wrap" ref={ref} onClick={(e) => e.stopPropagation()}>
+      <button type="button" className={plain ? "btn soft" : "btn soft sm"} onClick={() => setOpen((v) => !v)}>
+        {label}
+      </button>
+      {open && (
+        <div className={`minical confirm ${down ? "" : "up"}`} style={popStyle(ref.current, 260, !down)}>
+          <p>{question}</p>
+          <div className="row gap">
+            <button type="button" className="btn sm" onClick={() => { onYes(); setOpen(false); }}>{yes}</button>
+            <button type="button" className="btn soft sm" onClick={() => setOpen(false)}>{t("Cancel")}</button>
+          </div>
+        </div>
+      )}
+    </span>
+  );
+}
+
+function WhenChips({ onPick, extra }: { onPick: (days: number) => void; extra?: ReactNode }) {
+  return (
+    <div className="chips">
+      {WHEN_OPTIONS.map((o) => (
+        <button key={o.days} className="chip" onClick={() => onPick(o.days)}>
+          {t(o.label)}
         </button>
-        <NavLink
-          to="/profile"
-          title={sidebarCollapsed ? "Profile" : undefined}
-          className={({ isActive }) => (isActive ? "sidebar-profile active" : "sidebar-profile")}
-        >
-          <span className="mini-avatar">
-            {data.owner.name
-              .split(" ")
-              .map((part) => part[0])
-              .join("")
-              .slice(0, 2)}
-          </span>
-          <span>
-            <strong>{data.owner.name}</strong>
-            <small>{data.owner.role}</small>
-          </span>
-          <span className="mobile-user-icon">
-            <Icon name="user" />
-          </span>
-          <span className="profile-mobile-label">Profile</span>
-          <Icon name="chevronRight" />
-        </NavLink>
-      </aside>
-      <main className="main">
-        <Routes>
-          <Route path="/" element={<Today data={data} setData={setData} />} />
-          <Route path="/contacts" element={<Contacts data={data} setData={setData} />} />
-          <Route path="/contacts/:id" element={<ContactDetail data={data} setData={setData} />} />
-          <Route path="/schedule" element={<Schedule data={data} setData={setData} />} />
-          <Route path="/templates" element={<Templates data={data} setData={setData} />} />
-          <Route path="/profile" element={<Profile data={data} setData={setData} />} />
-        </Routes>
-      </main>
+      ))}
+      <DateChip onPick={onPick} />
+      {extra}
     </div>
   );
 }
 
-function PageHeader({
-  eyebrow,
-  title,
-  actions,
-}: {
-  eyebrow: string;
-  title: string;
-  actions?: ReactNode;
-}) {
+
+function SaveBar({ dirty, onSave, saved, extra }: { dirty: boolean; onSave: () => void; saved: boolean; extra?: ReactNode }) {
   return (
-    <header className="page-header">
-      <div>
-        <p className="eyebrow">{eyebrow}</p>
-        <h1>{title}</h1>
-      </div>
-      {actions && <div className="header-actions">{actions}</div>}
-    </header>
+    <div className="savebar">
+      {extra}
+      <span className="saved-note">{dirty ? t("Unsaved changes") : saved ? t("Saved") : ""}</span>
+      <button className="btn" disabled={!dirty} onClick={onSave}>
+        {t("Save")}
+      </button>
+    </div>
   );
 }
 
-function WeatherLine() {
-  const [now, setNow] = useState(new Date());
-  const [weather, setWeather] = useState<{ temp: number; code: number } | null>(null);
-
+function useSaved() {
+  const [saved, setSaved] = useState(false);
   useEffect(() => {
-    const tick = window.setInterval(() => setNow(new Date()), 30000);
-    const controller = new AbortController();
-    fetch(
-      "https://api.open-meteo.com/v1/forecast?latitude=43.6532&longitude=-79.3832&current=temperature_2m,weather_code&timezone=America%2FToronto",
-      { signal: controller.signal },
-    )
-      .then((response) => {
-        if (!response.ok) throw new Error("Weather request failed");
-        return response.json();
-      })
-      .then((json) => {
-        const temp = json?.current?.temperature_2m;
-        const code = json?.current?.weather_code;
-        if (typeof temp !== "number" || typeof code !== "number") throw new Error("Bad weather payload");
-        setWeather({
-          temp: Math.round(temp),
-          code,
-        });
-      })
-      .catch((error: unknown) => {
-        if (error instanceof DOMException && error.name === "AbortError") return;
-        setWeather(null);
-      });
-    return () => {
-      controller.abort();
-      window.clearInterval(tick);
-    };
-  }, []);
+    if (!saved) return;
+    const id = window.setTimeout(() => setSaved(false), 2500);
+    return () => window.clearTimeout(id);
+  }, [saved]);
+  return [saved, setSaved] as const;
+}
 
-  const date = new Intl.DateTimeFormat("en-CA", {
-    weekday: "long",
-    month: "long",
-    day: "numeric",
-    timeZone: TORONTO_TIME_ZONE,
-  }).format(now);
-  const time = new Intl.DateTimeFormat("en-CA", {
-    hour: "numeric",
-    minute: "2-digit",
-    hour12: true,
-    timeZone: TORONTO_TIME_ZONE,
-  })
-    .format(now)
-    .replace(/a\.m\./i, "AM")
-    .replace(/p\.m\./i, "PM");
-  const weatherIcon: IconName = !weather
-    ? "weatherCloud"
-    : weather.code <= 1
-      ? "weatherSun"
-      : weather.code <= 3
-        ? "weatherCloud"
-        : weather.code <= 67
-          ? "weatherRain"
-          : "weatherSnow";
-  const weatherLabel = !weather
-    ? "Weather unavailable"
-    : weather.code <= 1
-      ? "Clear"
-      : weather.code <= 3
-        ? "Cloudy"
-        : weather.code <= 67
-          ? "Rain"
-          : "Snow";
+/* ---------- Draft sheet: review, open in email app, mark sent ---------- */
+
+function useWide() {
+  const q = "(min-width: 1000px)";
+  const [wide, setWide] = useState(() => window.matchMedia(q).matches);
+  useEffect(() => {
+    const m = window.matchMedia(q);
+    const on = () => setWide(m.matches);
+    m.addEventListener("change", on);
+    return () => m.removeEventListener("change", on);
+  }, []);
+  return wide;
+}
+
+function ChIcon({ ch, size = 18 }: { ch: Channel; size?: number }) {
+  const p = { viewBox: "0 0 24 24", width: size, height: size, fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round" as const, strokeLinejoin: "round" as const };
+  if (ch === "sms")
+    return (
+      <svg {...p}><path d="M4 5h16v11H9l-5 4z" /></svg>
+    );
+  if (ch === "call")
+    return (
+      <svg {...p}><path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A15 15 0 0 1 3 6a2 2 0 0 1 2-2z" /></svg>
+    );
+  return (
+    <svg {...p}><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M3 7l9 6 9-6" /></svg>
+  );
+}
+const chLabel = (ch: Channel) => (ch === "call" ? t("Call") : ch === "sms" ? t("Text") : t("Email"));
+
+function DraftBody({
+  crm,
+  followUp,
+  onClose,
+  inline,
+}: {
+  crm: CRM;
+  followUp: FollowUp;
+  onClose: () => void;
+  inline?: boolean;
+}) {
+  const { data, setData } = crm;
+  const contact = data.contacts.find((c) => c.id === followUp.contactId);
+  const [channel, setChannelRaw] = useState<Channel>(followUp.channel);
+  const [subject, setSubject] = useState(followUp.subject);
+  const [body, setBody] = useState(followUp.draft);
+  const [sent, setSent] = useState(false);
+  const setChannel = (ch: Channel) => {
+    setChannelRaw(ch);
+    if (!contact || ch === "call") return;
+    const tpl = data.templates.find((x) => x.channel === ch);
+    if (!tpl) return;
+    const own = ch === followUp.channel && followUp.draft.trim();
+    setSubject(own ? followUp.subject : fill(tpl.subject, contact, data.owner));
+    setBody(own ? followUp.draft : fill(tpl.body, contact, data.owner));
+  };
+  const [copied, setCopied] = useState(false);
+  if (!contact) return null;
+
+  const templates = data.templates.filter((t) => t.channel === channel);
+  const canText = Boolean(contact.phone.trim());
+  const canEmail = isValidEmail(contact.email);
+
+  const applyTemplate = (id: string) => {
+    const t = data.templates.find((x) => x.id === id);
+    if (!t) return;
+    setSubject(fill(t.subject, contact, data.owner));
+    setBody(fill(t.body, contact, data.owner));
+  };
+
+  const open = () => {
+    window.location.href =
+      channel === "call" ? telHref(contact.phone) : channel === "sms" ? smsHref(contact.phone, body) : mailHref(contact.email, subject, body);
+    setSent(true);
+  };
+
+  const copy = async () => {
+    const ok = await copyText(channel === "sms" ? body : `Subject: ${subject}\n\n${body}`);
+    setCopied(ok);
+    setSent(true);
+    window.setTimeout(() => setCopied(false), 1800);
+  };
+
+  const snooze = (days: number) => {
+    setData((d) => ({
+      ...d,
+      followUps: d.followUps.map((x) => (x.id === followUp.id ? { ...x, date: addDays(todayISO(), days) } : x)),
+    }));
+    onClose();
+  };
+
+  const markReplied = () => {
+    setData((d) => ({
+      ...d,
+      followUps: d.followUps.map((x) =>
+        x.contactId === contact.id && x.status === "pending" ? { ...x, status: "done" as const } : x,
+      ),
+      contacts: d.contacts.map((c) =>
+        c.id === contact.id
+          ? { ...c, replied: true, history: [{ id: uid(), date: todayISO(), text: t("Replied") }, ...c.history] }
+          : c,
+      ),
+    }));
+    onClose();
+  };
+
+  const finish = (days: number | null) => {
+    setData((d) => {
+      const today = todayISO();
+      const follow: FollowUp[] = d.followUps.map((f) =>
+        f.id === followUp.id ? { ...f, status: "done" as const, subject, draft: body, channel } : f,
+      );
+      const tpl = emailTemplates(d)[0] ?? d.templates[0];
+      const next =
+        days !== null
+          ? [makeFollowUp(contact, addDays(today, days), tpl, d.owner)]
+          : [];
+      const note = {
+        id: uid(),
+        date: today,
+        text: channel === "call" ? t("Called") : channel === "sms" ? t("Texted") : `${t("Emailed")}: ${subject || t("(no subject)")}`,
+      };
+      return {
+        ...d,
+        followUps: [...follow, ...next],
+        contacts: d.contacts.map((c) =>
+          c.id === contact.id ? { ...c, history: [note, ...c.history], updatedAt: new Date().toISOString() } : c,
+        ),
+      };
+    });
+    onClose();
+  };
 
   return (
-    <div className="today-hero">
-      <div className="today-date">{date}</div>
-      <span className="today-separator">·</span>
-      <div className="today-time">{time}</div>
-      <div className="today-meta">
-        <span className="today-location">
-          <Icon name="location" size={20} />
-          Toronto
-        </span>
-        <span className="today-separator">·</span>
-        <span className="weather">
-          <Icon name={weatherIcon} size={22} />
-          {weather ? `${weather.temp}°C` : weatherLabel}
-        </span>
-      </div>
+    <div className="draft">
+      {inline && (
+        <div className="draft-head">
+          <div>
+            <Link to={`/contacts/${contact.id}`} className="name">
+              {fullName(contact)}
+              <span className="flag">{contact.region === "US" ? "🇺🇸" : "🇨🇦"}</span>
+            </Link>
+            <div className="sub">{contact.company}</div>
+          </div>
+          <span className={`due ${followUp.date < todayISO() ? "late" : ""}`}>{dueLabel(followUp.date)}</span>
+        </div>
+      )}
+      {!sent ? (
+        <div className="stack">
+          <div className="row wrap quiet-actions">
+            <Confirm label={t("Mark as done")} question={t("Mark this follow up as done?")} yes={t("Yes, done")} onYes={() => setSent(true)} />
+            <ChangeDate onPick={snooze} />
+            <Confirm label={t("They replied")} question={t("Mark as replied? This stops follow ups for this person.")} yes={t("Yes, they replied")} onYes={markReplied} />
+            <a
+              className="btn soft sm"
+              target="_blank"
+              rel="noreferrer"
+              href={gcalHref(`${channel === "call" ? t("Call") : channel === "sms" ? t("Text") : t("Email")}: ${fullName(contact)}`, followUp.date, followUp.time)}
+            >
+              {t("Add to calendar")}
+            </a>
+          </div>
+          <div className="seg" role="tablist">
+            <button className={`ch-email ${channel === "email" ? "on" : ""}`} onClick={() => setChannel("email")} aria-label={t("Email")} title={t("Email")}><ChIcon ch="email" /></button>
+            <button className={`ch-sms ${channel === "sms" ? "on" : ""}`} onClick={() => setChannel("sms")} aria-label={t("Text")} title={t("Text")}><ChIcon ch="sms" /></button>
+            <button className={`ch-call ${channel === "call" ? "on" : ""}`} onClick={() => setChannel("call")} aria-label={t("Call")} title={t("Call")}><ChIcon ch="call" /></button>
+          </div>
+          <div className="addr">
+            <div className="addr-row">
+              <span>{t("To")}</span>
+              <b>{channel === "email" ? contact.email || t("No email saved") : contact.phone ? `${contact.region === "US" ? "🇺🇸" : "🇨🇦"} +1 ${contact.phone}` : t("No phone saved")}</b>
+            </div>
+          </div>
+          {channel !== "call" && templates.length > 1 && (
+            <label className="field tpl-pick">
+              <select defaultValue="" onChange={(e) => e.target.value && applyTemplate(e.target.value)}>
+                <option value="">{t("Change template")}</option>
+                {templates.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {channel === "email" && (
+            <label className="field">
+              <span>{t("Subject")}</span>
+              <input value={subject} onChange={(e) => setSubject(e.target.value)} />
+            </label>
+          )}
+          <label className="field">
+            <span className="msg-label">
+              {channel === "call" ? t("Call notes") : t("Message")}
+              {channel !== "call" && (
+                <button type="button" className="copy-link" onClick={copy}>
+                  {copied ? t("Copied") : t("Copy message")}
+                </button>
+              )}
+            </span>
+            <textarea rows={6} value={body} onChange={(e) => setBody(e.target.value)} />
+          </label>
+          <div className="row end">
+            <button
+              className="btn"
+              onClick={() => {
+                open();
+                setSent(true);
+              }}
+              disabled={channel === "email" ? !canEmail : !canText}
+              title={channel === "email" && !canEmail ? t("Add a valid email first") : undefined}
+            >
+              {channel === "call" ? t("Call now") : channel === "sms" ? t("Send text") : t("Send email")}
+            </button>
+          </div>
+          {channel === "email" && !canEmail && (
+            <div className="hint warn">{t("This contact has no valid email yet. Add one on the contact page.")}</div>
+          )}
+        </div>
+      ) : (
+        <div className="stack">
+          <p className="lead">{t("Nice. When should this person come back to your list?")}</p>
+          <WhenChips
+            onPick={(days) => finish(days)}
+            extra={
+              <button className="chip quiet" onClick={() => finish(null)}>
+                {t("No more follow ups")}
+              </button>
+            }
+          />
+          <button className="link" onClick={() => setSent(false)}>
+            {t("Back to the draft")}
+          </button>
+        </div>
+      )}
     </div>
   );
 }
 
-function Today({
-  data,
-  setData,
-}: {
-  data: CRMData;
-  setData: React.Dispatch<React.SetStateAction<CRMData>>;
-}) {
-  const navigate = useNavigate();
-  const nowTick = useNowTick(30000);
-  const clock = new Date(nowTick);
-  const due = data.followUps
-    .filter((item) => item.status === "pending" && item.date <= todayISO())
-    .sort((a, b) =>
-      `${a.date}T${padTime(a.time)}`.localeCompare(`${b.date}T${padTime(b.time)}`),
-    );
-  const pending = data.followUps
-    .filter((item) => item.status === "pending")
-    .sort((a, b) =>
-      `${a.date}T${padTime(a.time)}`.localeCompare(`${b.date}T${padTime(b.time)}`),
-    );
-  const upcoming = pending.filter((item) => item.date > todayISO());
-  const visibleFollowUps = due.length ? due : upcoming.slice(0, 1);
-  const isOverdue = (item: FollowUp) => isPastToronto(item.date, item.time, clock);
-  const overdueCount = due.filter(isOverdue).length;
+function DraftSheet({ crm, followUp, onClose }: { crm: CRM; followUp: FollowUp; onClose: () => void }) {
+  const contact = crm.data.contacts.find((c) => c.id === followUp.contactId);
+  if (!contact) return null;
+  return (
+    <Modal title={fullName(contact)} onClose={onClose}>
+      <DraftBody key={followUp.id} crm={crm} followUp={followUp} onClose={onClose} />
+    </Modal>
+  );
+}
 
-  const updateStatus = (id: string, status: FollowUp["status"]) => {
-    setData((current) => {
-      const target = current.followUps.find((item) => item.id === id);
+/* ---------- Today ---------- */
+
+function FollowRow({ crm, f, on, onPick }: { crm: CRM; f: FollowUp; on: boolean; onPick: () => void }) {
+  const contact = crm.data.contacts.find((c) => c.id === f.contactId);
+  if (!contact) return null;
+  const overdue = f.status === "pending" && diffDays(f.date, todayISO()) < 0;
+  const last = contact.history[0];
+  return (
+    <button className={`rowsel ${on ? "on" : ""}`} onClick={onPick}>
+      <span className="rs-main">
+        <span className="rs-name">
+          {fullName(contact)}
+          <span className="flag">{contact.region === "US" ? "🇺🇸" : "🇨🇦"}</span>
+          <span className={`chtag ch-${f.channel}`} title={chLabel(f.channel)}><ChIcon ch={f.channel} size={14} /></span>
+        </span>
+        <span className="rs-sub">{contact.company || contact.email || t("No company")}</span>
+        {[contact.city, contact.buildingUse, contact.size].filter(Boolean).length > 0 && (
+          <span className="rs-sub">{[contact.city, contact.buildingUse, contact.size].filter(Boolean).join(" · ")}</span>
+        )}
+        {last && (
+          <span className="rs-last">
+            {last.text}
+          </span>
+        )}
+      </span>
+      <span className={`due ${overdue ? "late" : ""}`}>{f.status === "done" ? t("Completed") : f.status === "cancelled" ? t("Cancelled") : dueLabel(f.date)}</span>
+    </button>
+  );
+}
+
+function Today({ crm }: { crm: CRM }) {
+  const { data } = crm;
+  const wide = useWide();
+  const [pickedId, setPickedId] = useState<string | null>(null);
+  const [sheet, setSheet] = useState<FollowUp | null>(null);
+  const [tab, setTab] = useState<"due" | "overdue" | "today" | "later">("due");
+  const today = todayISO();
+  const pending = data.followUps
+    .filter((f) => f.status === "pending" && data.contacts.some((c) => c.id === f.contactId))
+    .sort((a, b) => a.date.localeCompare(b.date));
+  const due = pending.filter((f) => f.date <= today);
+  const later = pending.filter((f) => f.date > today);
+  const overdue = due.filter((f) => f.date < today);
+  const dueToday = due.filter((f) => f.date === today);
+  const shown = tab === "overdue" ? overdue : tab === "today" ? dueToday : tab === "later" ? later : due;
+  const current = shown.find((f) => f.id === pickedId) ?? shown[0];
+  const pick = (k: "overdue" | "today" | "later") => {
+    setTab((v) => (v === k ? "due" : k));
+    setPickedId(null);
+  };
+
+  return (
+    <>
+      <div className="stats">
+        <button className={`stat ${overdue.length > 0 ? "late" : ""} ${tab === "overdue" ? "on" : ""}`} onClick={() => pick("overdue")}>
+          <div className="num">{overdue.length}</div>
+          <div className="lab">{t("Overdue")}</div>
+        </button>
+        <button className={`stat ${tab === "today" ? "on" : ""}`} onClick={() => pick("today")}>
+          <div className="num">{dueToday.length}</div>
+          <div className="lab">{t("Due today")}</div>
+        </button>
+        <button className={`stat ${tab === "later" ? "on" : ""}`} onClick={() => pick("later")}>
+          <div className="num">{later.length}</div>
+          <div className="lab">{t("Upcoming")}</div>
+        </button>
+      </div>
+
+      {pending.length === 0 ? (
+        <div className="empty">
+          <p>{data.contacts.length === 0 ? t("Add your first contact and a follow up will appear here.") : t("Nothing is due today.")}</p>
+          <Link to="/contacts?new=1" className="btn">
+            {t("Add contact")}
+          </Link>
+        </div>
+      ) : (
+        <div className="split">
+          <div className="split-list">
+            <h3>{t("To follow up")}</h3>
+            <div className="list">
+              {shown.length === 0 && <div className="hint">{t("Nothing here.")}</div>}
+              {shown.map((f) => (
+                <FollowRow
+                  key={f.id}
+                  crm={crm}
+                  f={f}
+                  on={wide && current?.id === f.id}
+                  onPick={() => (wide ? setPickedId(f.id) : setSheet(f))}
+                />
+              ))}
+            </div>
+          </div>
+          {wide && current && (
+            <aside className="split-detail panel">
+              <DraftBody key={current.id} crm={crm} followUp={current} onClose={() => setPickedId(null)} inline />
+            </aside>
+          )}
+        </div>
+      )}
+
+      {sheet && <DraftSheet crm={crm} followUp={sheet} onClose={() => setSheet(null)} />}
+    </>
+  );
+}
+
+/* ---------- Contacts ---------- */
+
+function ContactForm({
+  crm,
+  onClose,
+}: {
+  crm: CRM;
+  onClose: (id?: string) => void;
+}) {
+  const { data, setData } = crm;
+  const [f, setF] = useState({ firstName: "", lastName: "", company: "", email: "", phone: "", city: "", buildingUse: "", size: "", notes: "" });
+  const [region, setRegion] = useState<Region>("CA");
+  const [days, setDays] = useState<number | null>(null);
+  const [templateId, setTemplateId] = useState(emailTemplates(data)[0]?.id ?? "");
+  const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
+    setF((v) => ({ ...v, [k]: e.target.value }));
+  const valid = (f.firstName.trim() || f.lastName.trim()) && (!f.email.trim() || isValidEmail(f.email));
+
+  const save = () => {
+    const now = new Date().toISOString();
+    const contact: Contact = {
+      id: uid(),
+      firstName: f.firstName.trim(),
+      lastName: f.lastName.trim(),
+      company: f.company.trim(),
+      phone: f.phone.trim(),
+      email: f.email.trim(),
+      region,
+      city: "",
+      buildingUse: f.buildingUse.trim(),
+      size: "",
+      notes: f.notes.trim(),
+      replied: false,
+      createdAt: now,
+      updatedAt: now,
+      history: [],
+    };
+    setData((d) => {
+      const tpl = d.templates.find((t) => t.id === templateId) ?? emailTemplates(d)[0];
       return {
-        ...current,
-        followUps: current.followUps.map((item) => (item.id === id ? { ...item, status } : item)),
-        contacts: target
-          ? current.contacts.map((contact) =>
-              contact.id === target.contactId
-                ? {
-                    ...contact,
-                    updatedAt: new Date().toISOString(),
-                    history: [
-                      {
-                        id: crypto.randomUUID(),
-                        date: todayISO(),
-                        text: `${channelName(target.channel)} follow-up ${status === "done" ? "completed" : "cancelled"}.`,
-                      },
-                      ...contact.history,
-                    ],
-                  }
-                : contact,
-            )
-          : current.contacts,
+        ...d,
+        contacts: [contact, ...d.contacts],
+        followUps:
+          days === null
+            ? d.followUps
+            : [...d.followUps, makeFollowUp(contact, addDays(todayISO(), days), tpl, d.owner)],
+      };
+    });
+    onClose(contact.id);
+  };
+
+  return (
+    <Modal title={t("New contact")} onClose={() => onClose()}>
+      <div className="stack">
+        <div className="grid2">
+          <label className="field">
+            <span>{t("First name")}</span>
+            <input autoFocus value={f.firstName} onChange={set("firstName")} />
+          </label>
+          <label className="field">
+            <span>{t("Last name")}</span>
+            <input value={f.lastName} onChange={set("lastName")} />
+          </label>
+        </div>
+        <label className="field">
+          <span>{t("Email")}</span>
+          <input type="email" value={f.email} onChange={set("email")} />
+        </label>
+        <div className="grid2">
+          <label className="field">
+            <span>{t("Company")}</span>
+            <input value={f.company} onChange={set("company")} />
+          </label>
+          <label className="field">
+            <span>{t("Phone")}</span>
+            <div className="phone"><span className="cc-pick"><button type="button" className={region === "CA" ? "on" : ""} onClick={() => setRegion("CA")}>🇨🇦</button><button type="button" className={region === "US" ? "on" : ""} onClick={() => setRegion("US")}>🇺🇸</button><i>+1</i></span><input type="tel" value={f.phone} onChange={set("phone")} /></div>
+          </label>
+        </div>
+        <label className="field">
+          <span>{t("Project")}</span>
+          <input placeholder={t("Warehouse, 40 x 60 ft, Toronto")} value={f.buildingUse} onChange={set("buildingUse")} />
+        </label>
+        <label className="field">
+          <span>{t("Notes")}</span>
+          <textarea rows={3} value={f.notes} onChange={set("notes")} />
+        </label>
+        <div className="field">
+          <span>{t("First follow up")}</span>
+          <div className="chips">
+            {WHEN_OPTIONS.map((o) => (
+              <button key={o.days} className={`chip ${days === o.days ? "on" : ""}`} onClick={() => setDays(o.days)}>
+                {t(o.label)}
+              </button>
+            ))}
+            <DateChip onPick={(d) => setDays(d)} on={days !== null && !WHEN_OPTIONS.some((o) => o.days === days)} />
+            <button className={`chip quiet ${days === null ? "on" : ""}`} onClick={() => setDays(null)}>
+              {t("None")}
+            </button>
+          </div>
+        </div>
+        {days !== null && emailTemplates(data).length > 1 && (
+          <label className="field">
+            <span>{t("Email template")}</span>
+            <select value={templateId} onChange={(e) => setTemplateId(e.target.value)}>
+              {emailTemplates(data).map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <div className="row end">
+          <button className="btn soft" onClick={() => onClose()}>
+            {t("Cancel")}
+          </button>
+          <button className="btn" disabled={!valid} onClick={save}>
+            {t("Save contact")}
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+function Contacts({ crm, selectedId }: { crm: CRM; selectedId?: string }) {
+  const { data } = crm;
+  const nav = useNavigate();
+  const [q, setQ] = useState("");
+  const [reg, setReg] = useState<"all" | Region>("all");
+  const [sort, setSort] = useState<{ key: "created" | "name" | "company" | "due"; dir: 1 | -1 }>({ key: "due", dir: 1 });
+  const pickSort = (key: "created" | "name" | "company" | "due") =>
+    setSort((v) => (v.key === key ? { key, dir: (v.dir * -1) as 1 | -1 } : { key, dir: key === "created" ? -1 : 1 }));
+  const [adding, setAdding] = useState(() => window.location.hash.includes("new=1"));
+  const nextFor = (id: string) =>
+    data.followUps
+      .filter((f) => f.contactId === id && f.status === "pending")
+      .sort((a, b) => a.date.localeCompare(b.date))[0];
+
+  const rows = useMemo(() => {
+    const term = q.trim().toLowerCase();
+    const nextDate = (id: string) =>
+      data.followUps
+        .filter((f) => f.contactId === id && f.status === "pending")
+        .map((f) => f.date)
+        .sort()[0] ?? "9999-99-99";
+    const list = data.contacts
+      .filter((c) => reg === "all" || c.region === reg)
+      .filter((c) =>
+        !term ? true : [c.firstName, c.lastName, c.company, c.email, c.phone].join(" ").toLowerCase().includes(term),
+      );
+    const val = (c: Contact) =>
+      sort.key === "name" ? fullName(c).toLowerCase() : sort.key === "company" ? (c.company || "\uffff").toLowerCase() : sort.key === "due" ? nextDate(c.id) : c.createdAt;
+    return [...list].sort((a, b) => (val(a) < val(b) ? -1 : val(a) > val(b) ? 1 : 0) * sort.dir);
+  }, [data.contacts, data.followUps, q, reg, sort]);
+
+  return (
+    <>
+      <header className="page-head row between">
+        <div>
+          <h1>{t("Contacts")}</h1>
+        </div>
+        <button className="btn" onClick={() => setAdding(true)}>
+          {t("Add contact")}
+        </button>
+      </header>
+      {data.contacts.length > 0 && (
+        <div className="row gap wrap filter-row">
+          <input className="search" placeholder={t("Search")} value={q} onChange={(e) => setQ(e.target.value)} />
+          <div className="chips">
+            <button className={`chip ${reg === "all" ? "on" : ""}`} onClick={() => setReg("all")}>
+              {t("All")}
+            </button>
+            <button className={`chip ${reg === "CA" ? "on" : ""}`} onClick={() => setReg("CA")}>
+              🇨🇦
+            </button>
+            <button className={`chip ${reg === "US" ? "on" : ""}`} onClick={() => setReg("US")}>
+              🇺🇸
+            </button>
+          </div>
+        </div>
+      )}
+      {data.contacts.length === 0 ? (
+        <div className="empty">
+          <p>{t("No contacts yet.")}</p>
+        </div>
+      ) : (
+        <div className="plain-list">
+          <div className={`plain-head ${selectedId !== undefined ? "compact" : ""}`}>
+            {(
+              [
+                ["name", t("Name")],
+                ["company", t("Company")],
+                ["due", t("Next")],
+              ] as const
+            ).map(([k, label]) => (
+              <button key={k} className={`sort ${sort.key === k ? "on" : ""} ${k === "due" ? "end" : ""}`} onClick={() => pickSort(k)}>
+                {label}
+                <svg className="sort-arrow" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">{sort.key === k ? (sort.dir === 1 ? <path d="M12 19V5M6 11l6-6 6 6" /> : <path d="M12 5v14M6 13l6 6 6-6" />) : <path d="M8 9l4-4 4 4M8 15l4 4 4-4" />}</svg>
+              </button>
+            ))}
+          </div>
+          {rows.map((c) => {
+            const n = nextFor(c.id);
+            return (
+              <Link key={c.id} to={`/contacts/${c.id}`} className={`plain-row ${selectedId === c.id ? "on" : ""} ${selectedId !== undefined ? "compact" : ""}`}>
+                <span className="pr-main">
+                  <span className="pr-name">
+                    {fullName(c)}
+                    <span className="flag">{c.region === "US" ? "🇺🇸" : "🇨🇦"}</span>
+                  </span>
+                  <span className="pr-sub">{c.company}</span>
+                </span>
+                <span className="pr-sub pr-hide">{c.email}</span>
+                <span className="pr-sub pr-hide">{c.phone ? `${c.region === "US" ? "🇺🇸" : "🇨🇦"} +1 ${c.phone}` : ""}</span>
+                <span className="pr-date">{c.replied ? t("Replied") : n ? dueLabel(n.date) : t("No follow up")}</span>
+              </Link>
+            );
+          })}
+          {rows.length === 0 && <div className="empty small">{t("Nobody matches that search.")}</div>}
+        </div>
+      )}
+      {adding && (
+        <ContactForm
+          crm={crm}
+          onClose={(id) => {
+            setAdding(false);
+            if (id) nav(`/contacts/${id}`);
+          }}
+        />
+      )}
+    </>
+  );
+}
+
+
+function ContactDetails({ contact, onSave }: { contact: Contact; onSave: (p: Partial<Contact>) => void }) {
+  const pick = (c: Contact) => ({
+    firstName: c.firstName,
+    lastName: c.lastName,
+    company: c.company,
+    email: c.email,
+    phone: c.phone,
+    notes: c.notes,
+    region: c.region,
+    city: "",
+    buildingUse: [c.buildingUse, c.size, c.city].filter(Boolean).join(", "),
+    size: "",
+  });
+  const [d, setD] = useState(() => pick(contact));
+  const [saved, setSaved] = useSaved();
+  const base = pick(contact);
+  const dirty = (Object.keys(d) as (keyof typeof d)[]).some((k) => d[k] !== base[k]);
+  const set = (k: keyof typeof d) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
+    setD((v) => ({ ...v, [k]: e.target.value }));
+  return (
+    <section className="panel">
+      <h3>{t("Details")}</h3>
+      <div className="stack">
+        <div className="grid2">
+          <label className="field">
+            <span>{t("First name")}</span>
+            <input value={d.firstName} onChange={set("firstName")} />
+          </label>
+          <label className="field">
+            <span>{t("Last name")}</span>
+            <input value={d.lastName} onChange={set("lastName")} />
+          </label>
+        </div>
+        <label className="field">
+          <span>{t("Email")}</span>
+          <input type="email" value={d.email} onChange={set("email")} />
+        </label>
+        <div className="grid2">
+          <label className="field">
+            <span>{t("Company")}</span>
+            <input value={d.company} onChange={set("company")} />
+          </label>
+          <label className="field">
+            <span>{t("Phone")}</span>
+            <div className="phone"><span className="cc-pick"><button type="button" className={d.region === "CA" ? "on" : ""} onClick={() => setD((v) => ({ ...v, region: "CA" }))}>🇨🇦</button><button type="button" className={d.region === "US" ? "on" : ""} onClick={() => setD((v) => ({ ...v, region: "US" }))}>🇺🇸</button><i>+1</i></span><input type="tel" value={d.phone} onChange={set("phone")} /></div>
+          </label>
+        </div>
+        <label className="field">
+          <span>{t("Project")}</span>
+          <input placeholder={t("Warehouse, 40 x 60 ft, Toronto")} value={d.buildingUse} onChange={set("buildingUse")} />
+        </label>
+        <label className="field">
+          <span>{t("Notes")}</span>
+          <textarea rows={2} value={d.notes} onChange={set("notes")} />
+        </label>
+        <SaveBar
+          dirty={dirty}
+          saved={saved}
+          onSave={() => {
+            onSave({
+              firstName: d.firstName.trim(),
+              lastName: d.lastName.trim(),
+              company: d.company.trim(),
+              email: d.email.trim(),
+              phone: d.phone.trim(),
+              notes: d.notes.trim(),
+              region: d.region,
+              city: "",
+              buildingUse: d.buildingUse.trim(),
+              size: "",
+            });
+            setSaved(true);
+          }}
+        />
+      </div>
+    </section>
+  );
+}
+
+function ContactsLayout({ crm }: { crm: CRM }) {
+  const { id } = useParams();
+  const wide = useWide();
+  const nav = useNavigate();
+  const firstId = crm.data.contacts[0]?.id;
+  useEffect(() => {
+    if (wide && !id && firstId) nav(`/contacts/${firstId}`, { replace: true });
+  }, [wide, id, firstId, nav]);
+  if (!wide) return id ? <ContactPage crm={crm} /> : <Contacts crm={crm} />;
+  return (
+    <div className="split">
+      <div className="split-list">
+        <Contacts crm={crm} selectedId={id ?? ""} />
+      </div>
+      <div className="split-detail free">{id ? <ContactPage crm={crm} embedded /> : null}</div>
+    </div>
+  );
+}
+
+function ContactPage({ crm, embedded }: { crm: CRM; embedded?: boolean }) {
+  const { id } = useParams();
+  const nav = useNavigate();
+  const { data, setData } = crm;
+  const contact = data.contacts.find((c) => c.id === id);
+  const [note, setNote] = useState("");
+  const [open, setOpen] = useState<FollowUp | null>(null);
+
+  if (!contact) {
+    return (
+      <div className="empty">
+        <p>{t("That contact is not here.")}</p>
+        <Link to="/contacts" className="btn">
+          {t("Back to contacts")}
+        </Link>
+      </div>
+    );
+  }
+
+  const next = data.followUps
+    .filter((f) => f.contactId === contact.id && f.status === "pending")
+    .sort((a, b) => a.date.localeCompare(b.date))[0];
+
+  const patch = (p: Partial<Contact>) =>
+    setData((d) => ({
+      ...d,
+      contacts: d.contacts.map((c) => (c.id === contact.id ? { ...c, ...p, updatedAt: new Date().toISOString() } : c)),
+    }));
+
+  const [flashed, setFlashed] = useState(false);
+  const flash = () => {
+    setFlashed(true);
+    setTimeout(() => setFlashed(false), 2500);
+  };
+
+  const schedule = (days: number) => {
+    flash();
+    setData((d) => {
+      const date = addDays(todayISO(), days);
+      const existing = d.followUps.find((f) => f.contactId === contact.id && f.status === "pending");
+      if (existing)
+        return { ...d, followUps: d.followUps.map((f) => (f.id === existing.id ? { ...f, date } : f)) };
+      const tpl = emailTemplates(d)[0] ?? d.templates[0];
+      return {
+        ...d,
+        contacts: d.contacts.map((c) => (c.id === contact.id ? { ...c, replied: false } : c)),
+        followUps: [...d.followUps, makeFollowUp(contact, date, tpl, d.owner)],
       };
     });
   };
 
+  const unreply = () =>
+    setData((d) => {
+      const last = d.followUps.filter((f) => f.contactId === contact.id && f.status !== "pending").sort((a, b) => b.date.localeCompare(a.date))[0];
+      return {
+        ...d,
+        followUps: d.followUps.map((f) => (last && f.id === last.id ? { ...f, status: "pending" as const } : f)),
+        contacts: d.contacts.map((c) => (c.id === contact.id ? { ...c, replied: false, history: c.history.filter((h, i) => !(i === 0 && h.text === t("Replied"))) } : c)),
+      };
+    });
+
+  const stop = () =>
+    setData((d) => ({
+      ...d,
+      followUps: d.followUps.map((f) =>
+        f.contactId === contact.id && f.status === "pending" ? { ...f, status: "cancelled" as const } : f,
+      ),
+    }));
+
+  const addNote = () => {
+    if (!note.trim()) return;
+    patch({ history: [{ id: uid(), date: todayISO(), text: note.trim() }, ...contact.history] });
+    setNote("");
+  };
+
+  const remove = () => {
+    setData((d) => ({
+      ...d,
+      contacts: d.contacts.filter((c) => c.id !== contact.id),
+      followUps: d.followUps.filter((f) => f.contactId !== contact.id),
+    }));
+    nav("/contacts");
+  };
+
   return (
-    <div className="page today-page">
-      <WeatherLine />
-      {data.notice && (
-        <div className="reply-banner notice-banner">
-          <Icon name="check" />
-          <span>{data.notice}</span>
-          <button
-            className="text-button"
-            onClick={() => setData((current) => ({ ...current, notice: "" }))}
-          >
-            Dismiss
-          </button>
-        </div>
+    <>
+      {!embedded && (
+        <Link to="/contacts" className="back">
+          {t("Contacts")}
+        </Link>
       )}
-      <div className="quick-grid">
-        <button className="quick-link contacts-link" onClick={() => navigate("/contacts")}>
-          <span className="quick-icon">
-            <Icon name="contacts" size={22} />
-          </span>
-          <span>
-            <strong>
-              {data.contacts.length} Contact{data.contacts.length === 1 ? "" : "s"}
-            </strong>
-            <small>Search and follow up</small>
-          </span>
-          <Icon name="arrow" size={20} />
-        </button>
-        <button className="quick-link schedule-link" onClick={() => navigate("/schedule")}>
-          <span className="quick-icon">
-            <Icon name="calendar" size={22} />
-          </span>
-          <span>
-            <strong>Schedule</strong>
-            <small>
-              {pending.length} follow-up{pending.length === 1 ? "" : "s"} scheduled
-            </small>
-          </span>
-          <Icon name="arrow" size={20} />
-        </button>
-      </div>
-      <section className="section today-work">
-        <div className="section-heading">
-          <div>
-            <h2>{due.length ? "Today’s to-dos" : "Next follow-up"}</h2>
+      <div className="panel one-card">
+      <header className="page-head">
+        <h1 className="nameline">
+          {fullName(contact)}
+          {contact.company && <span className="co">{contact.company}</span>}
+        </h1>
+      </header>
+
+      <div className="nextbar">
+        <div className="inline-lv">
+          <div className="label">{t("Next follow up")}</div>
+          <div className="big">
+            {contact.replied && !next ? t("They replied") : next ? `${fmtDate(next.date)}` : t("None scheduled")}
+            {next && <span className="nb-rel">{dueLabel(next.date)}</span>}
+            {flashed && <span className="nb-rel">{t("Saved")}</span>}
           </div>
-          <span
-            className={`count-pill due-count ${overdueCount ? "overdue" : due.length ? "today" : upcoming.length ? "upcoming" : ""}`}
-          >
-            {overdueCount
-              ? `${overdueCount} overdue`
-              : due.length
-                ? `${due.length} due today`
-                : upcoming.length
-                  ? `Due ${formatShortDate(upcoming[0].date)}`
-                  : "Nothing due"}
-          </span>
         </div>
-        {visibleFollowUps.length === 0 ? (
-          <div className="empty-state">
-            <Icon name="check" size={25} />
-            <strong>You’re caught up.</strong>
-            <span>No follow-ups are scheduled.</span>
-          </div>
-        ) : (
-          <div className="due-list">
-            {visibleFollowUps.map((item) => {
-              const contact = data.contacts.find((entry) => entry.id === item.contactId);
-              if (!contact) return null;
-              const canOpen =
-                item.channel === "email" ? Boolean(contact.email) : Boolean(contact.phone);
-              return (
-                <article
-                  className={`due-card ${item.channel} ${isOverdue(item) ? "is-overdue" : ""}`}
-                  key={item.id}
-                >
-                  <div className="due-card-top">
-                    <span className={`channel-icon ${item.channel}`}>
-                      <Icon name={item.channel === "email" ? "mail" : "message"} />
-                    </span>
-                    <div>
-                      <span className="channel-label">{item.channel}</span>
-                      <h3>
-                        {contact.region === "CA" ? "🇨🇦" : "🇺🇸"} {contact.firstName}{" "}
-                        {contact.lastName}
-                        {contact.company && <span> · {contact.company}</span>}
-                      </h3>
-                      <small className="due-time">
-                        <span>
-                          {isOverdue(item)
-                            ? "Overdue"
-                            : item.date === todayISO()
-                              ? "Due today"
-                              : `Due ${formatShortDate(item.date)}`}
-                        </span>
-                        {formatTime(item.time)}
-                      </small>
-                    </div>
-                  </div>
-                  <p className="draft-text">{item.draft}</p>
-                  <p className="draft-only-note">{DRAFT_ONLY_NOTE}</p>
-                  <div className="card-actions">
-                    <button
-                      className="button primary"
-                      disabled={!canOpen}
-                      onClick={() => openDraft(item, contact)}
-                    >
-                      <Icon name={item.channel === "sms" ? "message" : "mail"} />
-                      {draftActionLabel(item.channel)}
-                    </button>
-                    <button className="button" onClick={() => void copyText(item.draft)}>
-                      <Icon name="copy" />
-                      Copy
-                    </button>
-                    <button className="button" onClick={() => updateStatus(item.id, "done")}>
-                      <Icon name="check" />
-                      Done
-                    </button>
-                    <button
-                      className="button subtle"
-                      onClick={() => updateStatus(item.id, "cancelled")}
-                    >
-                      <Icon name="x" />
-                      Cancel
-                    </button>
-                  </div>
-                </article>
-              );
-            })}
-          </div>
-        )}
-      </section>
-    </div>
-  );
-}
+        <div className="nb-actions">
+          {contact.replied && (
+            <button className="btn soft" onClick={unreply}>
+              {t("Not replied")}
+            </button>
+          )}
+          <ChangeDate plain down onPick={schedule} label={next ? t("Change date") : t("Schedule follow up")} />
+          {next && <Confirm plain down label={t("Stop following up")} question={t("Stop following up with this person?")} yes={t("Yes, stop")} onYes={stop} />}
+          {next && (
+            <button className="btn" onClick={() => setOpen(next)}>
+              {t("Write message")}
+            </button>
+          )}
+        </div>
+      </div>
 
-function openDraft(item: FollowUp, contact: Contact) {
-  if (item.channel === "email") {
-    if (!contact.email.trim()) return;
-    window.location.href = `mailto:${contact.email.trim()}?subject=${encodeURIComponent(item.subject || "Future Buildings follow-up")}&body=${encodeURIComponent(item.draft)}`;
-  } else {
-    if (!contact.phone.trim()) return;
-    window.location.href = smsHref(contact.phone, item.draft);
-  }
-}
+      <div className="cols">
+        <ContactDetails key={contact.id} contact={contact} onSave={patch} />
 
-function Contacts({
-  data,
-  setData,
-}: {
-  data: CRMData;
-  setData: React.Dispatch<React.SetStateAction<CRMData>>;
-}) {
-  const [query, setQuery] = useState("");
-  const [page, setPage] = useState(1);
-  const [showNew, setShowNew] = useState(false);
-  const navigate = useNavigate();
-  const pageSize = 10;
-  const filtered = data.contacts.filter((contact) =>
-    `${contact.firstName} ${contact.lastName} ${contact.company} ${contact.email} ${contact.phone}`
-      .toLowerCase()
-      .includes(query.toLowerCase()),
-  );
-  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
-  const safePage = Math.min(page, totalPages);
-  const visible = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
-
-  useEffect(() => setPage(1), [query]);
-  useEffect(() => {
-    if (page > totalPages) setPage(totalPages);
-  }, [page, totalPages]);
-
-  return (
-    <div className="page">
-      <PageHeader
-        eyebrow="Relationship pipeline"
-        title="Contacts"
-        actions={
-          <button className="button primary" onClick={() => setShowNew(true)}>
-            <Icon name="plus" />
-            New contact
-          </button>
-        }
-      />
-      <div className="toolbar">
-        <label className="search-field">
-          <Icon name="search" />
+      <section className="panel">
+        <h3>{t("Contact log")}</h3>
+        <div className="row gap">
           <input
-            aria-label="Search contacts"
-            placeholder="Search name, company, phone, or email"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            className="grow"
+            placeholder={t("e.g. Called, he will reply next week")}
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && addNote()}
           />
-        </label>
-        <span>
-          {filtered.length} contact{filtered.length === 1 ? "" : "s"}
-        </span>
-      </div>
-      <div className="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Name</th>
-              <th>Company</th>
-              <th>Phone</th>
-              <th>Email</th>
-              <th>Region</th>
-              <th>
-                <span className="sr-only">Open</span>
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {visible.map((contact) => (
-              <tr
-                key={contact.id}
-                tabIndex={0}
-                aria-label={`Open ${contact.firstName} ${contact.lastName}`}
-                onClick={() => navigate(`/contacts/${contact.id}`)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    navigate(`/contacts/${contact.id}`);
-                  }
-                }}
-              >
-                <td>
-                  <strong>
-                    {contact.firstName} {contact.lastName}
-                  </strong>
-                </td>
-                <td>{contact.company || <span className="muted">Not provided</span>}</td>
-                <td>{contact.phone}</td>
-                <td>{contact.email}</td>
-                <td>
-                  <span
-                    className="region-pill"
-                    aria-label={contact.region === "CA" ? "Canada" : "United States"}
-                  >
-                    {contact.region === "CA" ? "🇨🇦" : "🇺🇸"}
-                  </span>
-                </td>
-                <td>
-                  <Icon name="chevronRight" />
-                </td>
-              </tr>
-            ))}
-            {visible.length === 0 && (
-              <tr>
-                <td colSpan={6} className="no-results">
-                  {data.contacts.length === 0
-                    ? "No contacts yet. Add your first contact to get started."
-                    : query.trim()
-                      ? "No contacts match your search."
-                      : "No contacts to show."}
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
-      <div className="pagination">
-        <span>
-          Showing {filtered.length ? (safePage - 1) * pageSize + 1 : 0}-
-          {Math.min(safePage * pageSize, filtered.length)} of {filtered.length}
-        </span>
-        <div>
-          <button
-            className="icon-button"
-            disabled={safePage === 1}
-            onClick={() => setPage((value) => value - 1)}
-            aria-label="Previous page"
-          >
-            <Icon name="chevronLeft" />
-          </button>
-          <span>
-            Page {safePage} of {totalPages}
-          </span>
-          <button
-            className="icon-button"
-            disabled={safePage === totalPages}
-            onClick={() => setPage((value) => value + 1)}
-            aria-label="Next page"
-          >
-            <Icon name="chevronRight" />
+          <button className="btn soft" onClick={addNote} disabled={!note.trim()}>
+            {t("Add")}
           </button>
         </div>
+        <div className="history">
+          {contact.history.length === 0 && <div className="hint">{t("Nothing yet.")}</div>}
+          {contact.history.map((h) => (
+            <div key={h.id} className="h-row">
+              <span className="h-date">{fmtDate(h.date)}</span>
+              <span>{h.text}</span>
+            </div>
+          ))}
+        </div>
+      </section>
       </div>
-      {showNew && <ContactModal setData={setData} onClose={() => setShowNew(false)} />}
-    </div>
+
+      <div className="danger-zone">
+        <Confirm plain down label={t("Delete contact")} question={t("Delete this contact and all their follow ups? This cannot be undone.")} yes={t("Delete")} onYes={remove} />
+      </div>
+
+      </div>
+
+      {open && <DraftSheet crm={crm} followUp={open} onClose={() => setOpen(null)} />}
+    </>
   );
 }
 
-function ContactDetail({
-  data,
-  setData,
-}: {
-  data: CRMData;
-  setData: React.Dispatch<React.SetStateAction<CRMData>>;
-}) {
-  const { id } = useParams();
-  const navigate = useNavigate();
-  const contact = data.contacts.find((item) => item.id === id);
-  const [notes, setNotes] = useState(contact?.notes ?? "");
-  const [scheduleChannel, setScheduleChannel] = useState<Channel | null>(null);
-  const [showEdit, setShowEdit] = useState(false);
-  const [editingNotes, setEditingNotes] = useState(false);
-  const [selectedSchedule, setSelectedSchedule] = useState<FollowUp | null>(null);
-  const nowTick = useNowTick(30000);
-  const clock = new Date(nowTick);
-  useEffect(() => setNotes(contact?.notes ?? ""), [contact?.notes]);
-  if (!contact)
+
+const monthLabel = (y: number, m: number) =>
+  currentLang === "zh"
+    ? `${y}年${m + 1}月`
+    : new Intl.DateTimeFormat("en-CA", { month: "long", year: "numeric", timeZone: "UTC" }).format(new Date(Date.UTC(y, m, 1)));
+
+const WEEKDAYS_EN = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const WEEKDAYS_ZH = ["日", "一", "二", "三", "四", "五", "六"];
+const isoOf = (y: number, m: number, d: number) =>
+  `${y}-${String(m + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+
+function NewFollowUp({ crm, date, onClose }: { crm: CRM; date: string; onClose: () => void }) {
+  const { data, setData } = crm;
+  const [contactId, setContactId] = useState(data.contacts[0]?.id ?? "");
+  const [channel, setChannel] = useState<Channel>("email");
+  const [when, setWhen] = useState(date);
+  const [time, setTime] = useState("09:00");
+  const contact = data.contacts.find((c) => c.id === contactId);
+  const tpls = data.templates.filter((x) => x.channel === channel);
+  const [tplId, setTplId] = useState(tpls[0]?.id ?? "");
+  const tpl = data.templates.find((x) => x.id === tplId && x.channel === channel) ?? tpls[0];
+  const ok = Boolean(contact && when);
+
+  if (data.contacts.length === 0)
     return (
-      <div className="page">
-        <button className="text-button" onClick={() => navigate("/contacts")}>
-          Back to contacts
-        </button>
-        <h1>Contact not found</h1>
-      </div>
+      <Modal title={t("New follow up")} onClose={onClose}>
+        <div className="stack">
+          <p className="lead">{t("Add a contact first.")}</p>
+          <Link className="btn" to="/contacts?new=1" onClick={onClose}>
+            {t("Add contact")}
+          </Link>
+        </div>
+      </Modal>
     );
 
-  const schedules = data.followUps.filter((item) => item.contactId === contact.id);
-  const saveNotes = () =>
-    setData((current) => ({
-      ...current,
-      contacts: current.contacts.map((item) =>
-        item.id === contact.id ? { ...item, notes, updatedAt: new Date().toISOString() } : item,
-      ),
-    }));
-  const finishNotes = () => {
-    saveNotes();
-    setEditingNotes(false);
+  const save = () => {
+    if (!contact) return;
+    const f = makeFollowUp(contact, when, tpl, data.owner);
+    f.channel = channel;
+    f.time = time;
+    setData((d) => ({ ...d, followUps: [...d.followUps, f] }));
+    onClose();
   };
-  const markReply = () => {
-    const stopped = data.followUps.filter(
-      (item) => item.contactId === contact.id && item.status === "pending",
-    ).length;
-    setData((current) => ({
-      ...current,
-      notice: `${contact.firstName} ${contact.lastName} replied.${stopped ? ` ${stopped} remaining follow-up${stopped === 1 ? "" : "s"} stopped.` : ""}`,
-      contacts: current.contacts.map((item) =>
-        item.id === contact.id
-          ? {
-              ...item,
-              replied: true,
-              updatedAt: new Date().toISOString(),
-              history: [
-                {
-                  id: crypto.randomUUID(),
-                  date: todayISO(),
-                  text: "Reply received. Active sequence stopped.",
-                },
-                ...item.history,
-              ],
-            }
-          : item,
-      ),
-      followUps: current.followUps.map((item) =>
-        item.contactId === contact.id && item.status === "pending"
-          ? { ...item, status: "cancelled" }
-          : item,
-      ),
-    }));
-  };
-  const cancelSequence = () =>
-    setData((current) => ({
-      ...current,
-      followUps: current.followUps.map((item) =>
-        item.contactId === contact.id && item.status === "pending"
-          ? { ...item, status: "cancelled" }
-          : item,
-      ),
-      contacts: current.contacts.map((item) =>
-        item.id === contact.id
-          ? {
-              ...item,
-              history: [
-                {
-                  id: crypto.randomUUID(),
-                  date: todayISO(),
-                  text: "Remaining sequence cancelled.",
-                },
-                ...item.history,
-              ],
-            }
-          : item,
-      ),
-    }));
 
   return (
-    <div className="page contact-page">
-      <header className="contact-header">
-        <div>
-          <button className="back-button" onClick={() => navigate("/contacts")}>
-            <Icon name="chevronLeft" />
-            All contacts
-          </button>
-          <h1>
-            {contact.firstName} {contact.lastName}
-          </h1>
-          <p>
-            {contact.region === "CA" ? "🇨🇦" : "🇺🇸"}
-            {contact.company && ` ${contact.company}`}
-          </p>
+    <Modal title={t("New follow up")} onClose={onClose}>
+      <div className="stack">
+        <label className="field">
+          <span>{t("Contact")}</span>
+          <select value={contactId} onChange={(e) => setContactId(e.target.value)}>
+            {data.contacts.map((c) => (
+              <option key={c.id} value={c.id}>
+                {fullName(c)}
+                {c.company ? ` · ${c.company}` : ""}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="seg">
+          <button className={`ch-email ${channel === "email" ? "on" : ""}`} onClick={() => setChannel("email")} aria-label={t("Email")} title={t("Email")}><ChIcon ch="email" /></button>
+          <button className={`ch-sms ${channel === "sms" ? "on" : ""}`} onClick={() => setChannel("sms")} aria-label={t("Text")} title={t("Text")}><ChIcon ch="sms" /></button>
+          <button className={`ch-call ${channel === "call" ? "on" : ""}`} onClick={() => setChannel("call")} aria-label={t("Call")} title={t("Call")}><ChIcon ch="call" /></button>
         </div>
-        <div className="contact-actions">
-          <button className="button" title="Edit contact details" onClick={() => setShowEdit(true)}>
-            <Icon name="edit" />
-            Edit
+        <div className="grid2">
+          <label className="field">
+            <span>{t("Date")}</span>
+            <input type="date" value={when} onChange={(e) => setWhen(e.target.value)} />
+          </label>
+          <label className="field">
+            <span>{t("Time")}</span>
+            <input type="time" value={time} onChange={(e) => setTime(e.target.value)} />
+          </label>
+        </div>
+        {tpls.length > 1 && (
+          <label className="field">
+            <span>{t("Template")}</span>
+            <select value={tpl?.id ?? ""} onChange={(e) => setTplId(e.target.value)}>
+              {tpls.map((x) => (
+                <option key={x.id} value={x.id}>
+                  {x.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <div className="row end">
+          <button className="btn soft" onClick={onClose}>
+            {t("Cancel")}
           </button>
-          <button
-            className="button"
-            title="Mark this contact as replied and stop pending follow-ups"
-            onClick={markReply}
-            disabled={contact.replied}
-          >
-            <Icon name="check" />
-            {contact.replied ? "Replied" : "Mark as replied"}
+          <button className="btn" disabled={!ok} onClick={save}>
+            {t("Save")}
           </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+function Pick({ label, value, options, onChange }: { label: string; value: number; options: { value: number; text: string }[]; onChange: (v: number) => void }) {
+  const [openMenu, setOpenMenu] = useState(false);
+  useEffect(() => {
+    if (!openMenu) return;
+    const close = () => setOpenMenu(false);
+    window.addEventListener("click", close);
+    return () => window.removeEventListener("click", close);
+  }, [openMenu]);
+  const cur = options.find((o) => o.value === value);
+  const menuRef = (el: HTMLDivElement | null) => el?.querySelector<HTMLElement>(".on")?.scrollIntoView({ block: "nearest" });
+  return (
+    <div className="pick" onClick={(e) => e.stopPropagation()}>
+      <button type="button" className="cal-select" aria-label={label} aria-expanded={openMenu} onClick={() => setOpenMenu((v) => !v)}>
+        {cur?.text}
+      </button>
+      {openMenu && (
+        <div className="pick-menu" role="listbox" ref={menuRef}>
+          {options.map((o) => (
+            <button
+              type="button"
+              key={o.value}
+              role="option"
+              aria-selected={o.value === value}
+              className={o.value === value ? "on" : ""}
+              onClick={() => {
+                onChange(o.value);
+                setOpenMenu(false);
+              }}
+            >
+              {o.text}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const CAL_START = Date.UTC(2025, 0, 1) - new Date(Date.UTC(2025, 0, 1)).getUTCDay() * 864e5;
+const CAL_WEEKS = Math.ceil((Date.UTC(2050, 11, 31) - CAL_START) / (7 * 864e5)) + 1;
+const calDate = (w: number, d: number) => {
+  const dt = new Date(CAL_START + (w * 7 + d) * 864e5);
+  return { y: dt.getUTCFullYear(), m: dt.getUTCMonth(), n: dt.getUTCDate() };
+};
+const weekOfMonth = (y: number, m: number) => Math.max(0, Math.floor((Date.UTC(y, m, 1) - CAL_START) / (7 * 864e5)));
+
+function Schedule({ crm }: { crm: CRM }) {
+  const { data, setData } = crm;
+  const today = todayISO();
+  const [cursor, setCursor] = useState(() => ({ y: Number(today.slice(0, 4)), m: Number(today.slice(5, 7)) - 1 }));
+  const [selected, setSelected] = useState(today);
+  const [adding, setAdding] = useState<string | null>(null);
+  const [open, setOpen] = useState<FollowUp | null>(null);
+
+  const move = (delta: number) =>
+    setCursor((c) => {
+      const d = new Date(Date.UTC(c.y, c.m + delta, 1));
+      return { y: d.getUTCFullYear(), m: d.getUTCMonth() };
+    });
+
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const fromScroll = useRef(false);
+  const rowH = () => {
+    const w = scrollRef.current?.querySelector(".cal-week") as HTMLElement | null;
+    return w ? w.offsetHeight + 3 : 99;
+  };
+  useEffect(() => {
+    if (fromScroll.current) {
+      fromScroll.current = false;
+      return;
+    }
+    const el = scrollRef.current;
+    if (el) el.scrollTop = weekOfMonth(cursor.y, cursor.m) * rowH();
+  }, [cursor.y, cursor.m]);
+  const onCalScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const idx = Math.min(CAL_WEEKS - 1, Math.round(el.scrollTop / rowH()) + 1);
+    const { y, m } = calDate(idx, 3);
+    if (y !== cursor.y || m !== cursor.m) {
+      fromScroll.current = true;
+      setCursor({ y, m });
+    }
+  };
+
+  const live = data.followUps.filter((f) => data.contacts.some((c) => c.id === f.contactId));
+  const byDay = (iso: string) => live.filter((f) => f.date === iso && f.status !== "cancelled");
+  const dayItems = byDay(selected).sort((a, b) => a.time.localeCompare(b.time));
+  const overdueAll = selected === today ? live.filter((f) => f.status === "pending" && f.date < today).sort((a, b) => a.date.localeCompare(b.date)) : [];
+  const shownItems = [...overdueAll, ...dayItems];
+  const wide = useWide();
+  const [pickedId, setPickedId] = useState<string | null>(null);
+  const curr = shownItems.find((f) => f.id === pickedId) ?? shownItems.find((f) => f.status === "pending") ?? shownItems[0];
+  const weekdays = currentLang === "zh" ? WEEKDAYS_ZH : WEEKDAYS_EN;
+
+  const cancel = (id: string) =>
+    setData((d) => ({ ...d, followUps: d.followUps.map((f) => (f.id === id ? { ...f, status: "cancelled" as const } : f)) }));
+
+  return (
+    <>
+      <header className="page-head row between wrap">
+        <div>
+          <h1>{t("Schedule")}</h1>
+        </div>
+        <div className="row gap">
           <button
-            className="button primary"
-            title="Schedule an email follow-up"
-            disabled={!contact.email}
-            onClick={() => setScheduleChannel("email")}
+            className="btn soft"
+            onClick={() =>
+              downloadIcs(
+                live
+                  .filter((f) => f.status === "pending")
+                  .map((f) => ({ id: f.id, title: `${f.channel === "call" ? t("Call") : f.channel === "sms" ? t("Text") : t("Email")}: ${fullName(data.contacts.find((c) => c.id === f.contactId)!)}`, date: f.date, time: f.time })),
+              )
+            }
           >
-            <Icon name="mail" />
-            Schedule email
+            {t("Export to calendar")}
           </button>
-          <button
-            className="button primary"
-            title="Schedule an SMS follow-up"
-            disabled={!contact.phone}
-            onClick={() => setScheduleChannel("sms")}
-          >
-            <Icon name="message" />
-            Schedule SMS
+          <button className="btn" onClick={() => setAdding(selected)}>
+            {t("New follow up")}
           </button>
         </div>
       </header>
-      <div className="contact-info-line">
-        <a href={`mailto:${contact.email}`}>
-          <Icon name="mail" />
-          {contact.email}
-        </a>
-        <a href={`tel:${contact.phone}`}>
-          <Icon name="phone" />
-          {contact.phone}
-        </a>
-      </div>
-      {contact.replied && (
-        <div className="reply-banner">
-          <Icon name="check" /> Reply received. Pending sequence steps were stopped.
+
+      <div className="sched">
+      <section className="panel cal">
+        <div className="cal-head">
+          <div className="cal-title row gap">
+            <Pick
+              label="Year"
+              value={cursor.y}
+              options={Array.from({ length: 26 }, (_, i) => 2025 + i).map((y) => ({ value: y, text: currentLang === "zh" ? `${y}年` : String(y) }))}
+              onChange={(y) => setCursor((c) => ({ ...c, y }))}
+            />
+            <Pick
+              label="Month"
+              value={cursor.m}
+              options={Array.from({ length: 12 }, (_, i) => ({
+                value: i,
+                text: currentLang === "zh" ? `${i + 1}月` : new Intl.DateTimeFormat("en-CA", { month: "long", timeZone: "UTC" }).format(new Date(Date.UTC(2000, i, 1))),
+              }))}
+              onChange={(m) => setCursor((c) => ({ ...c, m }))}
+            />
+          </div>
+          <div className="row gap">
+            <button
+              className="btn soft"
+              onClick={() => {
+                setCursor({ y: Number(today.slice(0, 4)), m: Number(today.slice(5, 7)) - 1 });
+                setSelected(today);
+              }}
+            >
+              {t("Today")}
+            </button>
+            <button className="icon-btn soft-bg" onClick={() => move(-1)} aria-label="Previous month">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M15 6l-6 6 6 6" /></svg>
+            </button>
+            <button className="icon-btn soft-bg" onClick={() => move(1)} aria-label="Next month">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M9 6l6 6-6 6" /></svg>
+            </button>
+          </div>
         </div>
-      )}
-      <div className="detail-grid">
-        <section className="detail-section">
-          <div className="section-heading">
-            <div>
-              <h2>Notes</h2>
-              <p>Project details and conversation notes.</p>
+        <div className="cal-wds">
+          {weekdays.map((w) => (
+            <div key={w} className="cal-wd">
+              {w}
             </div>
-            {!editingNotes && (
-              <button className="button" onClick={() => setEditingNotes(true)}>
-                Edit notes
-              </button>
-            )}
-          </div>
-          {editingNotes ? (
-            <>
-              <textarea
-                className="notes-area"
-                value={notes}
-                onChange={(event) => setNotes(event.target.value)}
-                placeholder="Add project requirements, timing, and next steps"
-              />
-              <div className="notes-actions">
-                <button
-                  className="button"
-                  onClick={() => {
-                    setNotes(contact.notes);
-                    setEditingNotes(false);
-                  }}
-                >
-                  Cancel
-                </button>
-                <button className="button primary" onClick={finishNotes}>
-                  Save notes
-                </button>
-              </div>
-            </>
-          ) : (
-            <div className="notes-display">{notes || "No notes yet."}</div>
-          )}
-        </section>
-        <section className="detail-section">
-          <div className="section-heading">
-            <div>
-              <h2>Follow-ups</h2>
-              <p>Reminders only. Open a draft when you are ready to send.</p>
-            </div>
-            {schedules.some((item) => item.status === "pending") && (
-              <button className="button danger" onClick={cancelSequence}>
-                Stop all
-              </button>
-            )}
-          </div>
-          <p className="draft-only-note follow-ups-note">{DRAFT_ONLY_NOTE}</p>
-          <div className="compact-list">
-            {schedules.map((item) => {
-              const overdue =
-                item.status === "pending" && isPastToronto(item.date, item.time, clock);
-              return (
-                <button
-                  className={`compact-item ${overdue ? "is-overdue" : ""}`}
-                  key={item.id}
-                  onClick={() => setSelectedSchedule(item)}
-                >
-                  <span className={`channel-icon ${item.channel}`}>
-                    <Icon name={item.channel === "email" ? "mail" : "message"} />
-                  </span>
-                  <span>
-                    <strong>{channelName(item.channel)}</strong>
-                    <small>
-                      {formatDate(item.date)} · {formatTime(item.time)}
-                      {overdue ? " · Open draft to send" : ""}
-                    </small>
-                  </span>
-                  <span
-                    className={`status ${item.status}${overdue ? " overdue" : ""}`}
+          ))}
+        </div>
+        <div className="cal-scroll" ref={scrollRef} onScroll={onCalScroll}>
+          {Array.from({ length: CAL_WEEKS }, (_, w) => (
+            <div key={w} className="cal-week">
+              {Array.from({ length: 7 }, (_, d) => {
+                const { y, m, n } = calDate(w, d);
+                const iso = isoOf(y, m, n);
+                const items = byDay(iso);
+                const shown = items.length > 3 ? 2 : items.length;
+                const other = y !== cursor.y || m !== cursor.m;
+                return (
+                  <button
+                    key={iso}
+                    className={`cal-cell ${iso === today ? "today" : ""} ${iso === selected ? "sel" : ""} ${other ? "other" : ""}`}
+                    onClick={() => setSelected(iso)}
                   >
-                    {item.status === "pending"
-                      ? overdue
-                        ? "Overdue"
-                        : "Upcoming"
-                      : capitalize(item.status)}
-                  </span>
-                </button>
-              );
-            })}
-            {!schedules.length && <p className="muted">No follow-ups scheduled.</p>}
-          </div>
-        </section>
-      </div>
-      <section className="detail-section history-section">
-        <div className="section-heading">
-          <div>
-            <h2>Activity</h2>
-            <p>Contact updates and completed actions.</p>
-          </div>
-        </div>
-        <div className="history-list">
-          {contact.history.map((item) => (
-            <div key={item.id}>
-              <span className="history-marker" />
-              <div>
-                <strong>{formatDate(item.date)}</strong>
-                <p>{item.text}</p>
-              </div>
+                    <span className="cal-num">{n === 1 ? (currentLang === "zh" ? `${m + 1}月1日` : `${new Intl.DateTimeFormat("en-CA", { month: "short", timeZone: "UTC" }).format(new Date(Date.UTC(2000, m, 1)))} 1`) : n}</span>
+                    <span className="cal-names">
+                      {items.slice(0, shown).map((f) => {
+                        const c = data.contacts.find((x) => x.id === f.contactId);
+                        return (
+                          <span key={f.id} className={`cal-name ${f.status !== "pending" ? "done" : iso < today ? "late" : ""}`}>
+                            {c ? fullName(c) : ""}
+                          </span>
+                        );
+                      })}
+                      {items.length > 3 && <span className="cal-more">+{items.length - 2}</span>}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           ))}
         </div>
       </section>
-      {showEdit && (
-        <ContactModal contact={contact} setData={setData} onClose={() => setShowEdit(false)} />
-      )}
-      {scheduleChannel && (
-        <FollowUpModal
-          channel={scheduleChannel}
-          contact={contact}
-          data={data}
-          setData={setData}
-          onClose={() => setScheduleChannel(null)}
-        />
-      )}
-      {selectedSchedule && (
-        <EventModal
-          event={selectedSchedule}
-          contact={contact}
-          setData={setData}
-          onClose={() => setSelectedSchedule(null)}
-        />
-      )}
-    </div>
-  );
-}
 
-function Templates({
-  data,
-  setData,
-}: {
-  data: CRMData;
-  setData: React.Dispatch<React.SetStateAction<CRMData>>;
-}) {
-  const [editing, setEditing] = useState<MessageTemplate | null | undefined>(undefined);
-  const [newChannel, setNewChannel] = useState<"email" | "sms">("email");
-  const remove = (id: string) =>
-    setData((current) => ({
-      ...current,
-      templates: current.templates.filter((item) => item.id !== id),
-    }));
-  const openNew = (channel: "email" | "sms") => {
-    setNewChannel(channel);
-    setEditing(null);
-  };
-
-  return (
-    <div className="page">
-      <PageHeader eyebrow="Reusable outreach" title="Templates" />
-      <div className="template-grid">
-        {(["email", "sms"] as const).map((channel) => (
-          <section className={`template-column ${channel}-template`} key={channel}>
-            <div className="template-title">
-              <span className={`channel-icon ${channel}`}>
-                <Icon name={channel === "email" ? "mail" : "message"} />
-              </span>
-              <div>
-                <strong>{channel === "email" ? "Email" : "SMS"}</strong>
-                <small>
-                  {channel === "email"
-                    ? "Subject and full message drafts"
-                    : "Own-phone message drafts"}
-                </small>
-              </div>
-              <button className="button" onClick={() => openNew(channel)}>
-                <Icon name="plus" />
-                Add
-              </button>
+      <section className="panel daypanel">
+        {selected !== today && (
+          <div className="row between">
+            <h3>{fmtDate(selected)}</h3>
+          </div>
+        )}
+        {shownItems.length === 0 ? (
+          <div className="empty small">{t("Nothing scheduled this day.")}</div>
+        ) : (
+          <div className="daysplit">
+            <div className="list">
+              {shownItems.map((f) => (
+                <FollowRow key={f.id} crm={crm} f={f} on={wide && curr?.id === f.id} onPick={() => (wide ? setPickedId(f.id) : f.status === "pending" && setOpen(f))} />
+              ))}
             </div>
-            <div className="template-list">
-              {data.templates
-                .filter((item) => item.channel === channel)
-                .map((template) => (
-                  <article className="template-card" key={template.id}>
-                    <strong>{template.name}</strong>
-                    {template.subject && <small>Subject: {template.subject}</small>}
-                    <p>{template.body}</p>
-                    <div>
-                      <button className="button" onClick={() => setEditing(template)}>
-                        Edit
-                      </button>
-                      <button className="button danger" onClick={() => remove(template.id)}>
-                        Delete
-                      </button>
-                    </div>
-                  </article>
-                ))}
-              {!data.templates.some((item) => item.channel === channel) && (
-                <p className="muted">No {channel === "email" ? "email" : "SMS"} templates yet.</p>
-              )}
-            </div>
-          </section>
-        ))}
-      </div>
-      <p className="privacy-note">
-        Messages open as drafts in your email or phone app. This CRM does not send messages or use a
-        paid messaging service.
-      </p>
-      {editing !== undefined && (
-        <TemplateModal
-          template={editing}
-          channel={editing?.channel ?? newChannel}
-          setData={setData}
-          onClose={() => setEditing(undefined)}
-        />
-      )}
-    </div>
-  );
-}
-
-function Schedule({
-  data,
-  setData,
-}: {
-  data: CRMData;
-  setData: React.Dispatch<React.SetStateAction<CRMData>>;
-}) {
-  const torontoNow = getTorontoParts();
-  const now = new Date(
-    Number(torontoNow.year),
-    Number(torontoNow.month) - 1,
-    Number(torontoNow.day),
-  );
-  const wheelGestureHandled = useRef(false);
-  const activeWheelDirection = useRef<1 | -1 | 0>(0);
-  const reverseWheelDistance = useRef(0);
-  const wheelResetTimer = useRef<number | null>(null);
-  const calendarRef = useRef<HTMLDivElement>(null);
-  const [monthDirection, setMonthDirection] = useState<1 | -1>(1);
-  const [cursor, setCursor] = useState(new Date(now.getFullYear(), now.getMonth(), 1));
-  const [newDate, setNewDate] = useState<string | null>(null);
-  const [selected, setSelected] = useState<FollowUp | null>(null);
-  const year = cursor.getFullYear();
-  const month = cursor.getMonth();
-  const firstDay = new Date(year, month, 1).getDay();
-  const daysInMonth = new Date(year, month + 1, 0).getDate();
-  const prevDays = new Date(year, month, 0).getDate();
-  const cells = Array.from({ length: 42 }, (_, index) => {
-    const number = index - firstDay + 1;
-    const date = new Date(year, month, number);
-    const inMonth = number > 0 && number <= daysInMonth;
-    return {
-      date,
-      inMonth,
-      day: inMonth ? number : number <= 0 ? prevDays + number : number - daysInMonth,
-    };
-  });
-  const toISO = (date: Date) =>
-    `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-  useEffect(() => {
-    const calendar = calendarRef.current;
-    if (!calendar) return;
-    const handleWheel = (event: WheelEvent) => {
-      event.preventDefault();
-      const movement = event.deltaY;
-      if (Math.abs(movement) < 2) return;
-      const gestureDirection: 1 | -1 = movement > 0 ? 1 : -1;
-      if (wheelResetTimer.current) window.clearTimeout(wheelResetTimer.current);
-      wheelResetTimer.current = window.setTimeout(() => {
-        wheelGestureHandled.current = false;
-        activeWheelDirection.current = 0;
-        reverseWheelDistance.current = 0;
-      }, 120);
-      if (wheelGestureHandled.current) {
-        if (activeWheelDirection.current === gestureDirection) return;
-        reverseWheelDistance.current += Math.abs(movement);
-        if (reverseWheelDistance.current < 32) return;
-      }
-      wheelGestureHandled.current = true;
-      activeWheelDirection.current = gestureDirection;
-      reverseWheelDistance.current = 0;
-      setMonthDirection(gestureDirection);
-      setCursor(
-        (current) => new Date(current.getFullYear(), current.getMonth() + gestureDirection, 1),
-      );
-    };
-    calendar.addEventListener("wheel", handleWheel, { passive: false });
-    return () => {
-      calendar.removeEventListener("wheel", handleWheel);
-      if (wheelResetTimer.current) window.clearTimeout(wheelResetTimer.current);
-    };
-  }, []);
-  const moveMonth = (delta: number) => {
-    setMonthDirection(delta > 0 ? 1 : -1);
-    setCursor(new Date(year, month + delta, 1));
-  };
-  const months = Array.from({ length: 12 }, (_, index) =>
-    new Intl.DateTimeFormat("en", { month: "long" }).format(new Date(2025, index, 1)),
-  );
-  const yearOptions = Array.from(
-    new Set([
-      ...Array.from({ length: 7 }, (_, index) => now.getFullYear() - 2 + index),
-      year,
-    ]),
-  ).sort((a, b) => a - b);
-
-  return (
-    <div className="page schedule-page">
-      <PageHeader
-        eyebrow="Follow-up planner"
-        title="Schedule"
-        actions={
-          <button className="button primary" onClick={() => setNewDate(todayISO())}>
-            <Icon name="plus" />
-            New follow-up
-          </button>
-        }
-      />
-      <div className="calendar-toolbar">
-        <div className="calendar-nav-group">
-          <button
-            className="button"
-            onClick={() => setCursor(new Date(now.getFullYear(), now.getMonth(), 1))}
-          >
-            Today
-          </button>
-          <div className="month-nav">
-            <button
-              className="icon-button"
-              onClick={() => moveMonth(-1)}
-              aria-label="Previous month"
-            >
-              <Icon name="chevronLeft" />
-            </button>
-            <h2
-              className={`month-title month-${monthDirection > 0 ? "next" : "previous"}`}
-              key={`${year}-${month}`}
-            >
-              {months[month]} {year}
-            </h2>
-            <button className="icon-button" onClick={() => moveMonth(1)} aria-label="Next month">
-              <Icon name="chevronRight" />
-            </button>
-          </div>
-        </div>
-        <div className="date-pickers">
-          <select
-            aria-label="Month"
-            value={month}
-            onChange={(event) => setCursor(new Date(year, Number(event.target.value), 1))}
-          >
-            {months.map((name, index) => (
-              <option value={index} key={name}>
-                {name}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label="Year"
-            value={year}
-            onChange={(event) => setCursor(new Date(Number(event.target.value), month, 1))}
-          >
-            {yearOptions.map((value) => (
-              <option key={value} value={value}>
-                {value}
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
-      <div className="calendar" ref={calendarRef} title="Scroll up or down to change month">
-        <div className="weekdays">
-          {["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((day) => (
-            <span key={day}>{day}</span>
-          ))}
-        </div>
-        <div
-          className={`calendar-grid month-${monthDirection > 0 ? "next" : "previous"}`}
-          key={`${year}-${month}`}
-        >
-          {cells.map(({ date, inMonth, day }) => {
-            const iso = toISO(date);
-            const canSchedule = inMonth && iso >= todayISO();
-            const events = data.followUps.filter(
-              (item) => item.date === iso && item.status !== "cancelled",
-            );
-            return (
-              <div
-                key={iso}
-                className={`calendar-day ${inMonth ? "" : "outside"} ${inMonth && !canSchedule ? "past" : ""} ${iso === todayISO() ? "today" : ""}`}
-                onClick={() => canSchedule && setNewDate(iso)}
-              >
-                {canSchedule ? (
-                  <button
-                    type="button"
-                    className="day-number"
-                    aria-label={`Add follow-up on ${formatDate(iso)}`}
-                  >
-                    {day}
-                  </button>
-                ) : (
-                  <span className="day-number">{day}</span>
-                )}
-                <span className="events">
-                  {events.slice(0, 3).map((event) => {
-                    const contact = data.contacts.find((item) => item.id === event.contactId);
-                    return (
-                      <button
-                        type="button"
-                        key={event.id}
-                        className={`event-chip ${event.channel}`}
-                        onClick={(click) => {
-                          click.stopPropagation();
-                          setSelected(event);
-                        }}
-                      >
-                        {contact ? `${contact.firstName} ${contact.lastName}` : "Contact"} ·{" "}
-                        {channelName(event.channel)}
-                      </button>
-                    );
-                  })}
-                  {events.length > 3 && (
-                    <span className="more-events">+{events.length - 3} more</span>
-                  )}
-                </span>
+            {wide && curr && curr.status !== "pending" && (
+              <div className="daydetail">
+                <section className="panel">
+                  <h3>{fullName(data.contacts.find((c) => c.id === curr.contactId)!)}</h3>
+                  <div className="hint">{curr.status === "done" ? t("Completed") : t("Cancelled")} · {fmtDate(curr.date)}</div>
+                  {curr.subject && <p><b>{curr.subject}</b></p>}
+                  <p style={{ whiteSpace: "pre-wrap" }}>{curr.draft}</p>
+                  <div className="row end">
+                    <button
+                      className="btn soft sm"
+                      onClick={() => setData((d) => ({ ...d, followUps: d.followUps.map((x) => (x.id === curr.id ? { ...x, status: "pending" as const } : x)), contacts: d.contacts.map((c) => (c.id === curr.contactId ? { ...c, replied: false } : c)) }))}
+                    >
+                      {t("Mark as not done")}
+                    </button>
+                  </div>
+                </section>
               </div>
-            );
-          })}
-        </div>
+            )}
+            {wide && curr && curr.status === "pending" && (
+              <div className="daydetail">
+                <DraftBody key={curr.id} crm={crm} followUp={curr} onClose={() => setPickedId(null)} inline />
+              </div>
+            )}
+          </div>
+        )}
+      </section>
       </div>
-      {newDate && (
-        <NewScheduleModal
-          date={newDate}
-          data={data}
-          setData={setData}
-          onClose={() => setNewDate(null)}
+
+      {adding && <NewFollowUp crm={crm} date={adding} onClose={() => setAdding(null)} />}
+      {open && <DraftSheet crm={crm} followUp={open} onClose={() => setOpen(null)} />}
+    </>
+  );
+}
+
+/* ---------- Templates ---------- */
+
+function TemplateEditor({ tpl, onSave, onDelete, canDelete }: { tpl: MessageTemplate; onSave: (p: Partial<MessageTemplate>) => void; onDelete: () => void; canDelete: boolean }) {
+  const [d, setD] = useState({ name: tpl.name, subject: tpl.subject, body: tpl.body });
+  const [saved, setSaved] = useSaved();
+  const dirty = d.name !== tpl.name || d.subject !== tpl.subject || d.body !== tpl.body;
+  return (
+    <section className="panel">
+      <div className="stack">
+        <label className="field">
+          <span>{t("Template name")}</span>
+          <input value={d.name} onChange={(e) => setD((v) => ({ ...v, name: e.target.value }))} />
+        </label>
+        {tpl.channel === "email" && (
+          <label className="field">
+            <span>{t("Subject")}</span>
+            <input value={d.subject} onChange={(e) => setD((v) => ({ ...v, subject: e.target.value }))} />
+          </label>
+        )}
+        <label className="field">
+          <span>{t("Message")}</span>
+          <textarea rows={10} value={d.body} onChange={(e) => setD((v) => ({ ...v, body: e.target.value }))} />
+        </label>
+        <div className="hint">{t("Placeholders: [First name], [Last name], [Company], [My name]. They fill in for each contact.")}</div>
+        <SaveBar
+          dirty={dirty}
+          saved={saved}
+          onSave={() => {
+            onSave(d);
+            setSaved(true);
+          }}
+          extra={canDelete ? <Confirm plain label={t("Delete template")} question={t("Delete this template?")} yes={t("Delete")} onYes={onDelete} /> : undefined}
         />
-      )}
-      {selected && (
-        <EventModal
-          event={selected}
-          contact={data.contacts.find((item) => item.id === selected.contactId)}
-          setData={setData}
-          onClose={() => setSelected(null)}
-        />
-      )}
-    </div>
-  );
-}
-
-function Profile({
-  data,
-  setData,
-}: {
-  data: CRMData;
-  setData: React.Dispatch<React.SetStateAction<CRMData>>;
-}) {
-  const [editing, setEditing] = useState(false);
-  return (
-    <div className="page">
-      <PageHeader
-        eyebrow="Account and sending details"
-        title="Profile"
-        actions={
-          <button className="button primary" onClick={() => setEditing(true)}>
-            Edit profile
-          </button>
-        }
-      />
-      <div className="profile-layout">
-        <div className="profile-identity">
-          <span className="profile-avatar">
-            {data.owner.name
-              .split(" ")
-              .map((part) => part[0])
-              .join("")
-              .slice(0, 2)}
-          </span>
-          <div>
-            <h2>{data.owner.name}</h2>
-            <p>{data.owner.role}</p>
-          </div>
-        </div>
-        <dl className="profile-details">
-          <div>
-            <dt>Company</dt>
-            <dd>
-          <a href={websiteHref(data.owner.site)} target="_blank" rel="noreferrer">
-                {data.owner.company}
-              </a>
-            </dd>
-          </div>
-          <div>
-            <dt>Email</dt>
-            <dd>
-              <a href={`mailto:${data.owner.email}`}>{data.owner.email}</a>
-            </dd>
-          </div>
-          <div>
-            <dt>🇨🇦 Phone</dt>
-            <dd>
-              <a href={`tel:${data.owner.caPhone}`}>{data.owner.caPhone}</a>
-            </dd>
-          </div>
-          <div>
-            <dt>🇺🇸 Phone</dt>
-            <dd>
-              {data.owner.usPhone ? (
-                <a href={`tel:${data.owner.usPhone}`}>{data.owner.usPhone}</a>
-              ) : (
-                "Not set"
-              )}
-            </dd>
-          </div>
-        </dl>
       </div>
-      {editing && (
-        <ProfileEditModal data={data} setData={setData} onClose={() => setEditing(false)} />
-      )}
-    </div>
+    </section>
   );
 }
 
-function Modal({
-  title,
-  eyebrow,
-  children,
-  footer,
-  onClose,
-}: {
-  title: string;
-  eyebrow: string;
-  children: ReactNode;
-  footer: ReactNode;
-  onClose: () => void;
-}) {
-  const titleId = useId();
-  const modalRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const previousActive =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    modalRef.current?.focus();
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        onClose();
-        return;
-      }
-      if (event.key !== "Tab" || !modalRef.current) return;
-      const focusable = Array.from(
-        modalRef.current.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ),
-      );
-      if (!focusable.length) {
-        event.preventDefault();
-        return;
-      }
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-      document.body.style.overflow = previousOverflow;
-      previousActive?.focus();
-    };
-  }, [onClose]);
-  return (
-    <div
-      className="modal-backdrop"
-      onMouseDown={(event) => event.target === event.currentTarget && onClose()}
-    >
-      <div
-        ref={modalRef}
-        tabIndex={-1}
-        className="modal"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-      >
-        <div className="modal-head">
-          <div>
-            <p className="eyebrow">{eyebrow}</p>
-            <h2 id={titleId}>{title}</h2>
-          </div>
-          <button className="icon-button" onClick={onClose} aria-label="Close">
-            <Icon name="x" />
-          </button>
-        </div>
-        <div className="modal-body">{children}</div>
-        <div className="modal-footer">{footer}</div>
-      </div>
-    </div>
-  );
-}
+function Templates({ crm }: { crm: CRM }) {
+  const { data, setData } = crm;
+  const [selected, setSelected] = useState(data.templates[0]?.id ?? "");
+  const tpl = data.templates.find((x) => x.id === selected) ?? data.templates[0];
 
-function ProfileEditModal({
-  data,
-  setData,
-  onClose,
-}: {
-  data: CRMData;
-  setData: React.Dispatch<React.SetStateAction<CRMData>>;
-  onClose: () => void;
-}) {
-  const [owner, setOwner] = useState(data.owner);
-  const ownerValid = Boolean(
-    owner.name.trim() &&
-    owner.company.trim() &&
-    isValidWebsite(owner.site) &&
-    isValidEmail(owner.email) &&
-    owner.caPhone.trim(),
-  );
-  const save = () => {
-    if (!ownerValid) return;
-    setData((current) => ({ ...current, owner }));
-    onClose();
-  };
-  return (
-    <Modal
-      title="Edit profile"
-      eyebrow={owner.name}
-      onClose={onClose}
-      footer={
-        <>
-          <button className="button" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="button primary" disabled={!ownerValid} onClick={save}>
-            Save changes
-          </button>
-        </>
-      }
-    >
-      <div className="form-grid two">
-        <Field label="Name">
-          <input
-            autoComplete="name"
-            value={owner.name}
-            onChange={(event) => setOwner({ ...owner, name: event.target.value })}
-          />
-        </Field>
-        <Field label="Role">
-          <input
-            value={owner.role}
-            onChange={(event) => setOwner({ ...owner, role: event.target.value })}
-          />
-        </Field>
-        <Field label="Company">
-          <input
-            autoComplete="organization"
-            value={owner.company}
-            onChange={(event) => setOwner({ ...owner, company: event.target.value })}
-          />
-        </Field>
-        <Field label="Company site">
-          <input
-            type="url"
-            value={owner.site}
-            onChange={(event) => setOwner({ ...owner, site: event.target.value })}
-          />
-        </Field>
-        <Field label="Email" wide>
-          <input
-            type="email"
-            autoComplete="email"
-            value={owner.email}
-            onChange={(event) => setOwner({ ...owner, email: event.target.value })}
-          />
-        </Field>
-        <Field label="🇨🇦 Phone">
-          <input
-            type="tel"
-            autoComplete="tel"
-            value={owner.caPhone}
-            onChange={(event) => setOwner({ ...owner, caPhone: event.target.value })}
-          />
-        </Field>
-        <Field label="🇺🇸 Phone">
-          <input
-            type="tel"
-            placeholder="Not set"
-            value={owner.usPhone}
-            onChange={(event) => setOwner({ ...owner, usPhone: event.target.value })}
-          />
-        </Field>
-        {!ownerValid && (
-          <p className="form-error field wide">
-            Name, company, site, valid email, and Canadian phone are required.
-          </p>
-        )}
-      </div>
-    </Modal>
-  );
-}
+  const patch = (p: Partial<MessageTemplate>) =>
+    setData((d) => ({ ...d, templates: d.templates.map((x) => (x.id === tpl?.id ? { ...x, ...p } : x)) }));
 
-function ContactModal({
-  contact,
-  setData,
-  onClose,
-}: {
-  contact?: Contact;
-  setData: React.Dispatch<React.SetStateAction<CRMData>>;
-  onClose: () => void;
-}) {
-  const [form, setForm] = useState({
-    firstName: contact?.firstName ?? "",
-    lastName: contact?.lastName ?? "",
-    company: contact?.company ?? "",
-    phone: contact?.phone ?? "",
-    email: contact?.email ?? "",
-    region: contact?.region ?? ("CA" as Region),
-    notes: contact?.notes ?? "",
-  });
-  const formValid = Boolean(form.firstName.trim() && form.phone.trim() && isValidEmail(form.email));
-  const save = () => {
-    if (!formValid) return;
-    if (contact) {
-      setData((current) => ({
-        ...current,
-        contacts: current.contacts.map((item) =>
-          item.id === contact.id
-            ? {
-                ...item,
-                ...form,
-                updatedAt: new Date().toISOString(),
-                history: [
-                  { id: crypto.randomUUID(), date: todayISO(), text: "Contact details updated." },
-                  ...item.history,
-                ],
-              }
-            : item,
-        ),
-      }));
-    } else {
-      const newContact: Contact = {
-        ...form,
-        id: crypto.randomUUID(),
-        replied: false,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        history: [{ id: crypto.randomUUID(), date: todayISO(), text: "Contact added." }],
-      };
-      setData((current) => ({ ...current, contacts: [newContact, ...current.contacts] }));
-    }
-    onClose();
-  };
-  return (
-    <Modal
-      title={contact ? "Edit contact" : "New contact"}
-      eyebrow="Relationship pipeline"
-      onClose={onClose}
-      footer={
-        <>
-          <button className="button" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="button primary" disabled={!formValid} onClick={save}>
-            Save contact
-          </button>
-        </>
-      }
-    >
-      <div className="form-grid two">
-        <Field label="First name">
-          <input
-            autoFocus
-            autoComplete="given-name"
-            value={form.firstName}
-            onChange={(event) => setForm({ ...form, firstName: event.target.value })}
-          />
-        </Field>
-        <Field label="Last name">
-          <input
-            autoComplete="family-name"
-            value={form.lastName}
-            onChange={(event) => setForm({ ...form, lastName: event.target.value })}
-          />
-        </Field>
-        <Field label="Company (optional)">
-          <input
-            autoComplete="organization"
-            value={form.company}
-            onChange={(event) => setForm({ ...form, company: event.target.value })}
-          />
-        </Field>
-        <Field label="Region">
-          <select
-            value={form.region}
-            onChange={(event) => setForm({ ...form, region: event.target.value as Region })}
-          >
-            <option value="CA">🇨🇦 Canada</option>
-            <option value="US">🇺🇸 United States</option>
-          </select>
-        </Field>
-        <Field label="Phone">
-          <input
-            type="tel"
-            autoComplete="tel"
-            value={form.phone}
-            onChange={(event) => setForm({ ...form, phone: event.target.value })}
-          />
-        </Field>
-        <Field label="Email">
-          <input
-            type="email"
-            autoComplete="email"
-            value={form.email}
-            onChange={(event) => setForm({ ...form, email: event.target.value })}
-          />
-        </Field>
-        <Field label="Notes" wide>
-          <textarea
-            value={form.notes}
-            onChange={(event) => setForm({ ...form, notes: event.target.value })}
-          />
-        </Field>
-        {!formValid && (
-          <p className="form-error field wide">First name, phone, and email are required.</p>
-        )}
-      </div>
-    </Modal>
-  );
-}
-
-function FollowUpModal({
-  channel,
-  contact,
-  data,
-  setData,
-  onClose,
-}: {
-  channel: Channel;
-  contact: Contact;
-  data: CRMData;
-  setData: React.Dispatch<React.SetStateAction<CRMData>>;
-  onClose: () => void;
-}) {
-  const isEmail = channel === "email";
-  const [date, setDate] = useState(todayISO());
-  const [time, setTime] = useState(defaultDueTime());
-  const contactReady = isEmail ? Boolean(contact.email) : Boolean(contact.phone);
-  const timeValid = !isPastToronto(date, time);
-  const scheduleValid = contactReady && timeValid;
-  const save = () => {
-    if (!scheduleValid) return;
-    const ownerPhone = contact.region === "US" ? data.owner.usPhone : data.owner.caPhone;
-    const companyReference = contact.company ? ` at ${contact.company}` : "";
-    const emailDraft = `Hi ${contact.firstName},\n\nI’m following up from Future Buildings about your project${companyReference}. What would be a good time for a quick call?\n\nJosh Schwartz`;
-    const callbackText = ownerPhone
-      ? ` Reply here or call ${ownerPhone} when convenient.`
-      : " Reply here when convenient.";
-    const followUp: FollowUp = {
-      id: crypto.randomUUID(),
-      contactId: contact.id,
+  const add = (channel: Channel) => {
+    const nt: MessageTemplate = {
+      id: uid(),
       channel,
-      date,
-      time: padTime(time),
-      status: "pending",
-      subject: isEmail ? "Your Future Buildings project" : "",
-      draft: isEmail
-        ? emailDraft
-        : `Hi ${contact.firstName}, it’s ${data.owner.name} from ${data.owner.company}. I’m following up about your project${companyReference}.${callbackText}`,
-    };
-    setData((current) => ({
-      ...current,
-      followUps: [...current.followUps, followUp],
-      contacts: current.contacts.map((item) =>
-        item.id === contact.id
-          ? {
-              ...item,
-              replied: false,
-              updatedAt: new Date().toISOString(),
-              history: [
-                {
-                  id: crypto.randomUUID(),
-                  date: todayISO(),
-                  text: `${channelName(channel)} follow-up scheduled.`,
-                },
-                ...item.history,
-              ],
-            }
-          : item,
-      ),
-    }));
-    onClose();
-  };
-  return (
-    <Modal
-      title={isEmail ? "Schedule email" : "Schedule SMS"}
-      eyebrow={`${contact.firstName} ${contact.lastName}`}
-      onClose={onClose}
-      footer={
-        <>
-          <button className="button" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="button primary" disabled={!scheduleValid} onClick={save}>
-            {isEmail ? "Schedule email" : "Schedule SMS"}
-          </button>
-        </>
-      }
-    >
-      <p className="schedule-explainer">{DRAFT_ONLY_NOTE}</p>
-      <div className={`channel-schedule ${isEmail ? "email-schedule" : "sms-schedule"}`}>
-        <div className="channel-schedule-title">
-          <span className={`channel-icon ${isEmail ? "" : "sms"}`}>
-            <Icon name={isEmail ? "mail" : "message"} />
-          </span>
-          <div>
-            <strong>{isEmail ? "Email" : "SMS"}</strong>
-            <small>
-              {isEmail
-                ? "Scheduled separately from SMS."
-                : "Scheduled separately from email."}
-            </small>
-          </div>
-        </div>
-        <div className="form-grid two">
-          <Field label="Date">
-            <input
-              type="date"
-              min={todayISO()}
-              value={date}
-              onChange={(event) => setDate(event.target.value)}
-            />
-          </Field>
-          <Field label="Time">
-            <input
-              type="time"
-              value={time}
-              onChange={(event) => setTime(event.target.value)}
-            />
-          </Field>
-        </div>
-      </div>
-      {!timeValid && (
-        <p className="form-error">
-          {isEmail ? "Email" : "SMS"} must be scheduled in the future.
-        </p>
-      )}
-      {!contactReady && (
-        <p className="form-error">
-          {isEmail
-            ? "Add an email address to this contact first."
-            : "Add a phone number to this contact first."}
-        </p>
-      )}
-      {!isEmail && (
-        <p className="line-preview">
-          Draft callback number: {contact.region === "CA" ? "🇨🇦" : "🇺🇸"}{" "}
-          {contact.region === "CA" ? data.owner.caPhone : data.owner.usPhone || "not set"}
-        </p>
-      )}
-    </Modal>
-  );
-}
-
-function NewScheduleModal({
-  date,
-  data,
-  setData,
-  onClose,
-}: {
-  date: string;
-  data: CRMData;
-  setData: React.Dispatch<React.SetStateAction<CRMData>>;
-  onClose: () => void;
-}) {
-  const [form, setForm] = useState({
-    contactId: data.contacts[0]?.id ?? "",
-    channel: "email" as Channel,
-    date,
-    time: date === todayISO() ? defaultDueTime() : "09:30",
-    subject: "",
-    draft: "",
-  });
-  const targetContact = data.contacts.find((contact) => contact.id === form.contactId);
-  const hasContacts = data.contacts.length > 0;
-  const contactMethodAvailable = Boolean(
-    targetContact && (form.channel === "email" ? targetContact.email : targetContact.phone),
-  );
-  const formValid = Boolean(
-    hasContacts &&
-    form.contactId &&
-    contactMethodAvailable &&
-    form.date &&
-    form.time &&
-    !isPastToronto(form.date, form.time),
-  );
-  const save = () => {
-    if (!formValid) return;
-    setData((current) => ({
-      ...current,
-      followUps: [
-        ...current.followUps,
-        {
-          ...form,
-          time: padTime(form.time),
-          id: crypto.randomUUID(),
-          status: "pending",
-        },
-      ],
-      contacts: current.contacts.map((contact) =>
-        contact.id === form.contactId
-          ? {
-              ...contact,
-              replied: false,
-              updatedAt: new Date().toISOString(),
-              history: [
-                {
-                  id: crypto.randomUUID(),
-                  date: todayISO(),
-                  text: `${channelName(form.channel)} follow-up scheduled.`,
-                },
-                ...contact.history,
-              ],
-            }
-          : contact,
-      ),
-    }));
-    onClose();
-  };
-  return (
-    <Modal
-      title="Schedule follow-up"
-      eyebrow={formatDate(date)}
-      onClose={onClose}
-      footer={
-        <>
-          <button className="button" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="button primary" disabled={!formValid} onClick={save}>
-            Schedule {form.channel === "email" ? "email" : "SMS"}
-          </button>
-        </>
-      }
-    >
-      <p className="schedule-explainer">
-        Schedule one email or one SMS at a time. Channels stay independent. {DRAFT_ONLY_NOTE}
-      </p>
-      <div className="form-grid two">
-        <Field label="Contact">
-          <select
-            value={form.contactId}
-            disabled={!hasContacts}
-            onChange={(event) => setForm({ ...form, contactId: event.target.value })}
-          >
-            {!hasContacts && <option value="">No contacts yet</option>}
-            {data.contacts.map((contact) => (
-              <option key={contact.id} value={contact.id}>
-                {contact.firstName} {contact.lastName}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <Field label="Channel">
-          <select
-            value={form.channel}
-            onChange={(event) => setForm({ ...form, channel: event.target.value as Channel })}
-          >
-            <option value="email">Email</option>
-            <option value="sms">SMS</option>
-          </select>
-        </Field>
-        <Field label="Date">
-          <input
-            type="date"
-            min={todayISO()}
-            value={form.date}
-            onChange={(event) => setForm({ ...form, date: event.target.value })}
-          />
-        </Field>
-        <Field label="Time">
-          <input
-            type="time"
-            value={form.time}
-            onChange={(event) => setForm({ ...form, time: event.target.value })}
-          />
-        </Field>
-        {form.channel === "email" && (
-          <Field label="Subject" wide>
-            <input
-              value={form.subject}
-              onChange={(event) => setForm({ ...form, subject: event.target.value })}
-            />
-          </Field>
-        )}
-        <Field label="Message draft" wide>
-          <textarea
-            value={form.draft}
-            onChange={(event) => setForm({ ...form, draft: event.target.value })}
-          />
-        </Field>
-        {!hasContacts && (
-          <p className="form-error field wide">Add a contact before scheduling a follow-up.</p>
-        )}
-        {form.date && form.time && isPastToronto(form.date, form.time) && (
-          <p className="form-error field wide">Choose a future date and time.</p>
-        )}
-        {hasContacts && !contactMethodAvailable && (
-          <p className="form-error field wide">
-            This contact does not have the required {form.channel === "email" ? "email" : "phone"}.
-          </p>
-        )}
-      </div>
-    </Modal>
-  );
-}
-
-function TemplateModal({
-  template,
-  channel,
-  setData,
-  onClose,
-}: {
-  template: MessageTemplate | null;
-  channel: "email" | "sms";
-  setData: React.Dispatch<React.SetStateAction<CRMData>>;
-  onClose: () => void;
-}) {
-  const [form, setForm] = useState<MessageTemplate>(
-    template ?? {
-      id: crypto.randomUUID(),
-      channel,
-      name: "",
+      name: channel === "email" ? t("Blank email") : t("Blank text"),
       subject: "",
       body: "",
-    },
-  );
-  const save = () => {
-    if (!form.name.trim()) return;
-    setData((current) => ({
-      ...current,
-      templates: template
-        ? current.templates.map((item) => (item.id === template.id ? form : item))
-        : [...current.templates, form],
-    }));
-    onClose();
+    };
+    setData((d) => ({ ...d, templates: [...d.templates, nt] }));
+    setSelected(nt.id);
   };
-  const addToken = (token: string) =>
-    setForm((current) => ({
-      ...current,
-      body: `${current.body}${current.body ? " " : ""}${token}`,
-    }));
-  return (
-    <Modal
-      title={template ? "Edit template" : `New ${channel === "email" ? "email" : "SMS"} template`}
-      eyebrow="Reusable message"
-      onClose={onClose}
-      footer={
-        <>
-          <button className="button" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="button primary" disabled={!form.name.trim()} onClick={save}>
-            Save template
-          </button>
-        </>
-      }
-    >
-      <div className="form-grid">
-        <Field label="Template title">
-          <input
-            autoFocus
-            value={form.name}
-            onChange={(event) => setForm({ ...form, name: event.target.value })}
-          />
-        </Field>
-        {channel === "email" && (
-          <Field label="Subject">
-            <input
-              value={form.subject}
-              onChange={(event) => setForm({ ...form, subject: event.target.value })}
-            />
-          </Field>
-        )}
-        <div className="token-bar modal-tokens">
-          <span>Tap to add into the message:</span>
-          {[
-            ["First name", "[First name]"],
-            ["Full name", "[Full name]"],
-            ["Company", "[Company]"],
-          ].map(([label, token]) => (
-            <button key={token} className="token" onClick={() => addToken(token)}>
-              {label}
-            </button>
-          ))}
-        </div>
-        <Field label="Message">
-          <textarea
-            className="template-editor"
-            value={form.body}
-            onChange={(event) => setForm({ ...form, body: event.target.value })}
-          />
-        </Field>
-      </div>
-    </Modal>
-  );
-}
 
-function EventModal({
-  event,
-  contact,
-  setData,
-  onClose,
-}: {
-  event: FollowUp;
-  contact?: Contact;
-  setData: React.Dispatch<React.SetStateAction<CRMData>>;
-  onClose: () => void;
-}) {
-  const navigate = useNavigate();
-  const nowTick = useNowTick(30000);
-  const [form, setForm] = useState(event);
-  const [isEditing, setIsEditing] = useState(false);
-  const canOpenDraft = Boolean(
-    contact && (event.channel === "email" ? contact.email : contact.phone),
-  );
-  const overdue =
-    event.status === "pending" && isPastToronto(form.date, form.time, new Date(nowTick));
-  const update = (status: FollowUp["status"]) => {
-    setData((current) => ({
-      ...current,
-      followUps: current.followUps.map((item) =>
-        item.id === event.id ? { ...item, status } : item,
-      ),
-      contacts: current.contacts.map((item) =>
-        item.id === event.contactId
-          ? {
-              ...item,
-              updatedAt: new Date().toISOString(),
-              history: [
-                {
-                  id: crypto.randomUUID(),
-                  date: todayISO(),
-                  text: `${channelName(event.channel)} follow-up ${status === "done" ? "completed" : "cancelled"}.`,
-                },
-                ...item.history,
-              ],
-            }
-          : item,
-      ),
-    }));
-    onClose();
+  const remove = () => {
+    if (!tpl || data.templates.length <= 1) return;
+    setData((d) => ({ ...d, templates: d.templates.filter((x) => x.id !== tpl.id) }));
+    setSelected(data.templates.find((x) => x.id !== tpl.id)?.id ?? "");
   };
-  const save = () => {
-    const next = { ...form, time: padTime(form.time) };
-    setData((current) => ({
-      ...current,
-      followUps: current.followUps.map((item) => (item.id === event.id ? next : item)),
-    }));
-    setForm(next);
-    setIsEditing(false);
-  };
-  const openContact = () => {
-    if (contact) navigate(`/contacts/${contact.id}`);
-    onClose();
-  };
-  const footer = isEditing ? (
-    <>
-      <button
-        className="button"
-        onClick={() => {
-          setForm(event);
-          setIsEditing(false);
-        }}
-      >
-        Cancel
-      </button>
-      <button className="button primary" onClick={save}>
-        Save changes
-      </button>
-    </>
-  ) : (
-    <>
-      <button className="button danger" onClick={() => update("cancelled")}>
-        Cancel follow-up
-      </button>
-      {contact && (
-        <button className="button" onClick={openContact}>
-          Open contact
-        </button>
-      )}
-      <button className="button" onClick={() => setIsEditing(true)}>
-        Edit
-      </button>
-      <button className="button" onClick={() => update("done")}>
-        <Icon name="check" />
-        Done
-      </button>
-      {canOpenDraft && contact && (
-        <button className="button primary" onClick={() => openDraft(form, contact)}>
-          {draftActionLabel(event.channel)}
-        </button>
-      )}
-    </>
-  );
+
   return (
-    <Modal
-      title={`${formatDate(form.date)} at ${formatTime(form.time)}`}
-      eyebrow={`${channelName(event.channel)} follow-up${overdue ? " · Overdue" : ""}`}
-      onClose={onClose}
-      footer={footer}
-    >
-      <p className="draft-only-note">{DRAFT_ONLY_NOTE}</p>
-      <div className="event-recipient">
+    <>
+      <header className="page-head row between wrap">
         <div>
-          <strong>
-            {event.channel === "sms"
-              ? contact
-                ? `${contact.region === "CA" ? "🇨🇦" : "🇺🇸"} ${contact.phone}`
-                : "Unknown phone"
-              : contact?.email || "Unknown email"}
-          </strong>
-          {contact && (
-            <small>
-              {contact.firstName} {contact.lastName}
-              {contact.company && ` · ${contact.company}`}
-            </small>
-          )}
+          <h1>{t("Templates")}</h1>
         </div>
+        <div className="row gap">
+          <button className="btn soft" onClick={() => add("email")}>
+            {t("New email")}
+          </button>
+          <button className="btn soft" onClick={() => add("sms")}>
+            {t("New text")}
+          </button>
+        </div>
+      </header>
+      <div className="chips tpl-tabs">
+        {[...data.templates].sort((a, b) => (a.channel === b.channel ? 0 : a.channel === "email" ? -1 : 1)).map((x) => (
+          <button key={x.id} className={`chip ${x.id === tpl?.id ? "on" : ""}`} onClick={() => setSelected(x.id)}>
+            <span className={`chtag ch-${x.channel}`} title={chLabel(x.channel)}><ChIcon ch={x.channel} size={14} /></span>
+            {x.name || t("Untitled")}
+          </button>
+        ))}
       </div>
-      {isEditing ? (
-        <div className="form-grid two event-form">
-          <Field label="Date">
-            <input
-              type="date"
-              value={form.date}
-              onChange={(change) => setForm({ ...form, date: change.target.value })}
-            />
-          </Field>
-          <Field label="Time">
-            <input
-              type="time"
-              value={form.time}
-              onChange={(change) => setForm({ ...form, time: change.target.value })}
-            />
-          </Field>
-          {form.channel === "email" && (
-            <Field label="Subject" wide>
-              <input
-                value={form.subject}
-                onChange={(change) => setForm({ ...form, subject: change.target.value })}
-              />
-            </Field>
-          )}
-          <Field label="Message draft" wide>
-            <textarea
-              value={form.draft}
-              onChange={(change) => setForm({ ...form, draft: change.target.value })}
-            />
-          </Field>
-        </div>
-      ) : (
-        <div className="event-preview">
-          {form.subject && (
-            <div>
-              <span>Subject</span>
-              <strong>{form.subject}</strong>
-            </div>
-          )}
-          <div>
-            <span>Message preview</span>
-            <p>{form.draft || "No message added."}</p>
-          </div>
-        </div>
+      {tpl && (
+        <TemplateEditor key={tpl.id} tpl={tpl} onSave={patch} onDelete={remove} canDelete={data.templates.length > 1} />
       )}
-    </Modal>
+    </>
   );
 }
 
-function Field({
-  label,
-  children,
-  wide = false,
-}: {
-  label: string;
-  children: ReactNode;
-  wide?: boolean;
-}) {
+/* ---------- Profile ---------- */
+
+function Profile({ crm }: { crm: CRM }) {
+  const { data, setData } = crm;
+  const o = data.owner;
+  const [d, setD] = useState(o);
+  const [saved, setSaved] = useSaved();
+  const dirty = (Object.keys(d) as (keyof typeof d)[]).some((k) => d[k] !== o[k]);
+  const set = (k: keyof typeof d) => (e: React.ChangeEvent<HTMLInputElement>) =>
+    setD((v) => ({ ...v, [k]: e.target.value }));
   return (
-    <label className={`field ${wide ? "wide" : ""}`}>
-      <span>{label}</span>
-      {children}
-    </label>
+    <>
+      <header className="page-head">
+        <h1>{t("Profile")}</h1>
+      </header>
+      <section className="panel">
+        <div className="stack">
+          <div className="grid2">
+            <label className="field">
+              <span>{t("Name")}</span>
+              <input value={d.name} onChange={set("name")} />
+            </label>
+            <label className="field">
+              <span>{t("Role")}</span>
+              <input value={d.role} onChange={set("role")} />
+            </label>
+          </div>
+          <div className="grid2">
+            <label className="field">
+              <span>{t("Company")}</span>
+              <input value={d.company} onChange={set("company")} />
+            </label>
+            <label className="field">
+              <span>{t("Website")}</span>
+              <input value={d.site} onChange={set("site")} />
+            </label>
+          </div>
+          <div className="grid3">
+            <label className="field">
+              <span>{t("Email")}</span>
+              <input type="email" value={d.email} onChange={set("email")} />
+            </label>
+            <div className="field">
+              <span>{t("Phone")}</span>
+              <div className="phone"><span className="cc">🇨🇦</span><input type="tel" value={d.caPhone} onChange={set("caPhone")} /></div>
+            </div>
+            <div className="field">
+              <span>{t("Phone")}</span>
+              <div className="phone"><span className="cc">🇺🇸</span><input type="tel" placeholder="+1" value={d.usPhone} onChange={set("usPhone")} /></div>
+            </div>
+          </div>
+          <SaveBar
+            dirty={dirty}
+            saved={saved}
+            onSave={() => {
+              setData((x) => ({ ...x, owner: { ...d } }));
+              setSaved(true);
+            }}
+          />
+        </div>
+      </section>
+    </>
   );
 }
 
-const dateValue = (date: string) => {
-  const [year, month, day] = date.split("-").map(Number);
-  return new Date(Date.UTC(year, month - 1, day, 12));
-};
-const formatDate = (date: string) =>
-  new Intl.DateTimeFormat("en-CA", {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-    timeZone: "UTC",
-  }).format(dateValue(date));
-const formatShortDate = (date: string) =>
-  new Intl.DateTimeFormat("en-CA", { month: "short", day: "numeric", timeZone: "UTC" }).format(
-    dateValue(date),
+/* ---------- Shell ---------- */
+
+function Shell() {
+  const [data, setData] = useCRM();
+  const [lang, setLang] = useState<Lang>(currentLang);
+  const pickLang = (l: Lang) => {
+    currentLang = l;
+    try {
+      localStorage.setItem(LANG_KEY, l);
+    } catch {
+      /* ignore */
+    }
+    setLang(l);
+  };
+  const crm: CRM = { data, setData };
+  const dueCount = data.followUps.filter(
+    (f) => f.status === "pending" && f.date <= todayISO() && data.contacts.some((c) => c.id === f.contactId),
+  ).length;
+
+  return (
+    <div className="app" key={lang}>
+      <nav className="top">
+        <Link to="/" className="brand">
+          <span>Future Buildings</span>
+        </Link>
+        <Clock />
+        <div className="tabs">
+          <NavLink to="/" end>
+            <Icon name="schedule" />
+            <span>{t("Schedule")}</span>
+            {dueCount > 0 && <span className="count">{dueCount}</span>}
+          </NavLink>
+          <NavLink to="/contacts">
+            <Icon name="contacts" />
+            <span>{t("Contacts")}</span>
+          </NavLink>
+          <NavLink to="/templates">
+            <Icon name="templates" />
+            <span>{t("Templates")}</span>
+          </NavLink>
+          <NavLink to="/profile">
+            <Icon name="profile" />
+            <span>{t("Profile")}</span>
+          </NavLink>
+          {HAS_ZH && (
+            <button className="lang" onClick={() => pickLang(lang === "zh" ? "en" : "zh")}>
+              {lang === "zh" ? "EN" : "中文"}
+            </button>
+          )}
+        </div>
+      </nav>
+      <main className="main">
+        <Routes>
+          <Route path="/" element={<Schedule crm={crm} />} />
+          <Route path="/contacts/:id?" element={<ContactsLayout crm={crm} />} />
+          
+          <Route path="/templates" element={<Templates crm={crm} />} />
+          <Route path="/profile" element={<Profile crm={crm} />} />
+          <Route path="*" element={<Today crm={crm} />} />
+        </Routes>
+      </main>
+      <footer className="credit">
+        <a href="https://wanshulu.com" target="_blank" rel="noreferrer">Design by Wanshu Lu</a>
+      </footer>
+    </div>
   );
-const formatTime = (time: string) => {
-  const normalized = padTime(time);
-  const [hourValue, minute] = normalized.split(":");
-  const hour = Number(hourValue);
-  if (Number.isNaN(hour)) return time || "12:00 AM";
-  return `${hour % 12 || 12}:${minute} ${hour >= 12 ? "PM" : "AM"}`;
-};
-const channelName = (channel: Channel) => (channel === "sms" ? "SMS" : "Email");
-const capitalize = (value: string) => value.charAt(0).toUpperCase() + value.slice(1);
+}
 
 export default function App() {
-  const [data, setData] = useCRM();
   return (
     <HashRouter>
-      <AppShell data={data} setData={setData} />
+      <Shell />
     </HashRouter>
   );
 }
