@@ -426,34 +426,55 @@ function makeDemo(base: CRMData): CRMData {
     replied: false,
     createdAt: now,
     updatedAt: now,
-    history: [{ id: `dh${i}`, date: addDays(today, -8), text: `${t("Emailed")}: ${p[2]}` }],
+    history: [{ id: `dh${i}`, date: addDays(today, -8), text: `${t("Emailed")}: Building options for ${p[2]}` }],
   }));
-  const channels: Channel[] = ["email", "sms", "call", "email", "email", "sms"];
-  const times = ["09:00", "10:30", "13:00", "14:30", "16:00"];
-  const offsets = [-3, 0, 0, 0, 0, 0, -1, -2, 1, 2, 3, 4, 5, 7];
-  for (let q = -30; q <= 150; q++) if (q !== 0 && !offsets.includes(q)) offsets.push(q);
-  [165, 180, 195, 210, 230, 250, 270, 300, 330, 360, 390].forEach((v) => offsets.push(v));
-  const followUps: FollowUp[] = offsets.map((o, k) => {
-    const i = (k * 7 + 3) % P.length;
-    const p = P[i];
-    const ch = channels[k % channels.length];
-    return {
-      id: `demof${k}`,
-      contactId: `demo${i}`,
-      channel: ch,
-      date: addDays(today, o),
-      time: times[k % times.length],
-      status: o < -3 ? (k % 4 ? "done" : "cancelled") : "pending",
-      subject: ch === "email" ? `Building options for ${p[2]}` : "",
-      draft:
-        ch === "email"
-          ? `Hi ${p[0]},\n\nThank you for your interest in Future Buildings. I’m reaching out to learn more about what ${p[2]} needs and to help you review the right building options.\n\nWould you have 10 minutes for a quick call this week?\n\nJosh Schwartz\nFuture Buildings Inc.`
+  const CH: Channel[] = ["email", "sms", "call", "email", "email", "sms"];
+  const TM = ["09:00", "10:30", "13:00", "14:30", "16:00"];
+  const sig = "\n\nJosh Schwartz\nFuture Buildings Inc.";
+  type Kind = "first" | "follow" | "options";
+  const mk = (id: string, i: number, ch: Channel, off: number, time: string, status: FollowUp["status"], kind: Kind): FollowUp => {
+    const q = P[i];
+    const draft =
+      kind === "first"
+        ? ch === "email"
+          ? `Hi ${q[0]},\n\nThank you for your interest in Future Buildings. I’m reaching out to learn more about what ${q[2]} needs and to help you review the right building options.\n\nWould you have 10 minutes for a quick call this week?${sig}`
           : ch === "sms"
-            ? `Hi ${p[0]}, it’s Josh from Future Buildings. Just checking in on the building options for ${p[2]}. Is now a good time to chat?`
-            : `Call ${p[0]} to review the quote for ${p[2]}.`,
-    };
+            ? `Hi ${q[0]}, it’s Josh from Future Buildings. Just checking in on the building options for ${q[2]}. Is now a good time to chat?`
+            : `Call ${q[0]} to review the quote for ${q[2]}.`
+        : kind === "follow"
+          ? ch === "email"
+            ? `Hi ${q[0]},\n\nJust checking in on the building options for ${q[2]}. Happy to answer any questions.${sig}`
+            : ch === "sms"
+              ? `Hi ${q[0]}, it’s Josh from Future Buildings. Checking in on ${q[2]}. Is now a good time to chat?`
+              : `Call to review the quote for ${q[2]}.`
+          : ch === "email"
+            ? `Hi ${q[0]},\n\nSharing a few building options for ${q[2]}. Let me know which one fits best.${sig}`
+            : ch === "sms"
+              ? `Hi ${q[0]}, it’s Josh from Future Buildings. Sent over the options for ${q[2]}. Any questions?`
+              : `Intro call with ${q[0]} at ${q[2]}.`;
+    const subject = ch !== "email" ? "" : kind === "follow" ? `Following up on ${q[2]}` : `Building options for ${q[2]}`;
+    return { id, contactId: `demo${i}`, channel: ch, date: addDays(today, off), time, status, subject, draft };
+  };
+  const followUps: FollowUp[] = [];
+  const firstOff = [-3, 0, 0, 5, -1, 1, 2, 3, 0, 7, -2, 4];
+  const firstMode = [0, 1, 2, 0, 1, 0, 2, 1, 0, 2, 1, 0];
+  firstOff.forEach((o, i) => followUps.push(mk(`demof${i}`, i, (["email", "sms", "call"] as Channel[])[firstMode[i]], o, "09:00", "pending", "first")));
+  [-24, -17, -11, -6, 9, 12, 14, 16, 19, 21, 23, 26, 28, 31, 34, 38, 41, 45, 49, 53, 58, 63, 70, 77, 84, 92, 98, 105].forEach((o, k) => {
+    const i = (k * 5 + (k % 3)) % 12;
+    followUps.push(mk(`demox${k}`, i, CH[k % CH.length], o, TM[k % 5], o < -2 ? (k % 4 ? "done" : "cancelled") : "pending", "follow"));
   });
-  return { ...base, contacts, followUps, demoDay: today };
+  const off3: number[] = [0, 0];
+  for (let q = -30; q <= 150; q++) if (q !== 0) off3.push(q);
+  [165, 180, 195, 210, 230, 250, 270, 300, 330, 360, 390].forEach((v) => off3.push(v));
+  off3.forEach((o, k) => {
+    const i = (k * 7 + (k % 4)) % 12;
+    followUps.push(mk(`demoz${k}`, i, CH[(k + 1) % CH.length], o, TM[(k + 2) % 5], o < 0 ? "done" : "pending", "follow"));
+  });
+  [-10, -10, -9, -9, -9, -8, -8, -7, -7, -7, -6, -6, -5, -5, -5, -4, -4, -4].forEach((o, k) => {
+    const i = (k * 7 + 2) % 12;
+    followUps.push(mk(`demoy${k}`, i, CH[(k + 2) % CH.length], o, TM[(k + 1) % 5], k % 6 === 5 ? "cancelled" : "done", "options"));
+  });
+  return { ...base, contacts, followUps, demoDay: `${today}|2` };
 }
 
 const STORE_KEY = "future-buildings-crm-v2";
@@ -465,7 +486,7 @@ function useCRM() {
       if (!saved) return makeDemo(initialData);
       const d = sanitizeCRM(JSON.parse(saved));
       if (!d.contacts.length && !d.followUps.length && !d.demoCleared) return makeDemo(d);
-      return d.demoDay && d.demoDay !== todayISO() ? makeDemo(d) : d;
+      return d.demoDay && d.demoDay !== `${todayISO()}|2` ? makeDemo(d) : d;
     } catch {
       return makeDemo(initialData);
     }
