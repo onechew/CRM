@@ -6,7 +6,7 @@ import { ZH } from "./zh";
 /* ---------- Language ---------- */
 
 type Lang = "en" | "zh";
-const HAS_ZH = Object.keys(ZH).length > 0;
+const HAS_ZH = false;
 let currentLang: Lang = "en";
 const LANG_KEY = "crm-lang-en-v2";
 const readLang = (): Lang => {
@@ -2177,8 +2177,8 @@ function Shell() {
     <div className="app" key={lang}>
       <nav className="top">
         <div className="brand">
-          <a href="https://futurebuildings.com/" target="_blank" rel="noreferrer">Future Buildings</a>
-          <a href="https://torosteelbuildings.com/" target="_blank" rel="noreferrer" className="brand2">Toro Steel</a>
+          <Link to="/">Future Buildings</Link>
+          <Link to="/" className="brand2">Toro Steel</Link>
         </div>
         <Clock />
         <div className="tabs">
