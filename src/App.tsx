@@ -2091,6 +2091,11 @@ function Profile({ crm, lang, onLang }: { crm: CRM; lang: Lang; onLang: (l: Lang
   const dirty = (Object.keys(d) as (keyof typeof d)[]).some((k) => d[k] !== o[k]);
   const set = (k: keyof typeof d) => (e: React.ChangeEvent<HTMLInputElement>) =>
     setD((v) => ({ ...v, [k]: e.target.value }));
+  const noCode = (v: string) => v.replace(/^\+1[\s-]*/, "");
+  const setPhone = (k: "caPhone" | "usPhone") => (e: React.ChangeEvent<HTMLInputElement>) => {
+    const x = e.target.value.replace(/^\+1[\s-]*/, "");
+    setD((v) => ({ ...v, [k]: x.trim() ? `+1-${x}` : "" }));
+  };
   return (
     <>
       <header className="page-head">
@@ -2113,19 +2118,19 @@ function Profile({ crm, lang, onLang }: { crm: CRM; lang: Lang; onLang: (l: Lang
               <span>{t("Company")}</span>
               <input value={d.company} onChange={set("company")} />
             </label>
-          </div>
-          <div className="grid3">
             <label className="field">
               <span>{t("Email")}</span>
               <input type="email" value={d.email} onChange={set("email")} />
             </label>
+          </div>
+          <div className="grid2">
             <div className="field">
               <span>{t("Phone")}</span>
-              <div className="phone"><span className="cc">🇨🇦</span><input type="tel" value={d.caPhone} onChange={set("caPhone")} /></div>
+              <div className="phone"><span className="cc">🇨🇦 +1</span><input type="tel" value={noCode(d.caPhone)} onChange={setPhone("caPhone")} /></div>
             </div>
             <div className="field">
               <span>{t("Phone")}</span>
-              <div className="phone"><span className="cc">🇺🇸</span><input type="tel" placeholder="+1" value={d.usPhone} onChange={set("usPhone")} /></div>
+              <div className="phone"><span className="cc">🇺🇸 +1</span><input type="tel" value={noCode(d.usPhone)} onChange={setPhone("usPhone")} /></div>
             </div>
           </div>
           {HAS_ZH && (
@@ -2147,12 +2152,20 @@ function Profile({ crm, lang, onLang }: { crm: CRM; lang: Lang; onLang: (l: Lang
           />
         </div>
       </section>
-      <section className="panel links-panel">
+      <section className="links-plain">
         <div className="field">
           <span>{t("Company websites")}</span>
-          <div className="chips">
-            <a className="chip" href="https://futurebuildings.com/" target="_blank" rel="noreferrer">futurebuildings.com</a>
-            <a className="chip" href="https://torosteelbuildings.com/" target="_blank" rel="noreferrer">torosteelbuildings.com</a>
+          <div className="site-links">
+            <a href="https://futurebuildings.com/" target="_blank" rel="noreferrer">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z" /></svg>
+              futurebuildings.com
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M7 17 17 7M8 7h9v9" /></svg>
+            </a>
+            <a href="https://torosteelbuildings.com/" target="_blank" rel="noreferrer">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3Z" /></svg>
+              torosteelbuildings.com
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M7 17 17 7M8 7h9v9" /></svg>
+            </a>
           </div>
         </div>
       </section>
@@ -2186,8 +2199,10 @@ function Shell() {
     <div className="app" key={lang}>
       <nav className="top">
         <div className="brand">
-          <Link to="/">Future Buildings</Link>
-          <Link to="/" className="brand2">Toro Steel</Link>
+          <Link to="/" className="brand-link">
+            <span>Future Buildings</span>
+            <span className="brand2">Toro Steel</span>
+          </Link>
         </div>
         <Clock />
         <div className="tabs">
@@ -2210,19 +2225,6 @@ function Shell() {
           </NavLink>
         </div>
       </nav>
-      {data.demoDay && (
-        <div className="demo-bar">
-          <span>{t("Sample data")}</span>
-          <Confirm
-            plain
-            down
-            label={t("Clear sample data")}
-            question={t("Remove all sample contacts and follow ups and start with your own?")}
-            yes={t("Clear all")}
-            onYes={() => setData((d) => ({ ...d, contacts: [], followUps: [], demoDay: undefined, demoCleared: true }))}
-          />
-        </div>
-      )}
       <main className="main">
         <Routes>
           <Route path="/" element={<Schedule crm={crm} />} />
