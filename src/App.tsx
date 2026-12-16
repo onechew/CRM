@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { HashRouter, Link, NavLink, Route, Routes, useNavigate, useParams } from "react-router-dom";
 
 import { ZH } from "./zh";
@@ -8,7 +8,7 @@ import { ZH } from "./zh";
 type Lang = "en" | "zh";
 const HAS_ZH = Object.keys(ZH).length > 0;
 let currentLang: Lang = "en";
-const LANG_KEY = "crm-lang";
+const LANG_KEY = "crm-lang-en-v2";
 const readLang = (): Lang => {
   if (!HAS_ZH) return "en";
   try {
@@ -17,7 +17,7 @@ const readLang = (): Lang => {
   } catch {
     /* ignore */
   }
-  return "zh";
+  return "en";
 };
 currentLang = readLang();
 const locale = () => (currentLang === "zh" ? "zh-TW" : "en-CA");
@@ -226,6 +226,16 @@ const dueLabel = (iso: string) => {
   if (d < 7) return fmtDate(iso);
   return fmtDate(iso);
 };
+
+const followLabel = (iso: string) => {
+  const d = diffDays(iso, todayISO());
+  if (d === 0) return t("Follow up today");
+  if (d === 1) return t("Follow up tomorrow");
+  if (d > 1) return t("Follow up {date}", { date: fmtDate(iso) });
+  return dueLabel(iso);
+};
+
+const relLabel = (iso: string) => (diffDays(iso, todayISO()) <= 1 ? dueLabel(iso) : "");
 
 const padTime = (time: string) => {
   const [h = "0", m = "00"] = time.split(":");
@@ -461,6 +471,18 @@ const ICONS: Record<string, string> = {
   profile: "M12 12a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM5 19.5a7 7 0 0 1 14 0",
 };
 
+const QI = {
+  done: "M5 12.5l4.5 4.5L19 7.5",
+  date: "M4 7h16v13H4zM4 11h16M8 4v4M16 4v4",
+  reply: "M9 14L4 9l5-5M4 9h10a6 6 0 016 6v2",
+  addcal: "M4 7h16v13H4zM4 11h16M8 4v4M16 4v4M12 14v4M10 16h4",
+};
+const QIcon = ({ k }: { k: keyof typeof QI }) => (
+  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ marginRight: 5, flex: "none" }}>
+    <path d={QI[k]} />
+  </svg>
+);
+
 function Icon({ name }: { name: keyof typeof ICONS }) {
   return (
     <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -572,13 +594,14 @@ function DateChip({ onPick, on }: { onPick: (days: number) => void; on?: boolean
   );
 }
 
-function ChangeDate({ onPick, label, down, plain }: { onPick: (days: number) => void; label?: string; down?: boolean; plain?: boolean }) {
+function ChangeDate({ onPick, label, down, plain, icon }: { onPick: (days: number) => void; label?: string; down?: boolean; plain?: boolean; icon?: ReactNode }) {
   const [open, setOpen] = usePopover();
   const [chosen, setChosen] = useState<number | null>(null);
   const ref = useRef<HTMLSpanElement>(null);
   return (
     <span className="datechip-wrap" ref={ref} onClick={(e) => e.stopPropagation()}>
       <button type="button" className={plain ? "btn soft" : "btn soft sm"} onClick={() => { setChosen(null); setOpen((v) => !v); }}>
+        {icon}
         {label ?? t("Change date")}
       </button>
       {open && (
@@ -603,12 +626,13 @@ function ChangeDate({ onPick, label, down, plain }: { onPick: (days: number) => 
   );
 }
 
-function Confirm({ label, question, yes, onYes, down, plain }: { label: string; question: string; yes: string; onYes: () => void; down?: boolean; plain?: boolean }) {
+function Confirm({ label, question, yes, onYes, down, plain, icon }: { label: string; question: string; yes: string; onYes: () => void; down?: boolean; plain?: boolean; icon?: ReactNode }) {
   const [open, setOpen] = usePopover();
   const ref = useRef<HTMLSpanElement>(null);
   return (
     <span className="datechip-wrap" ref={ref} onClick={(e) => e.stopPropagation()}>
       <button type="button" className={plain ? "btn soft" : "btn soft sm"} onClick={() => setOpen((v) => !v)}>
+        {icon}
         {label}
       </button>
       {open && (
@@ -691,6 +715,20 @@ function ChIcon({ ch, size = 18 }: { ch: Channel; size?: number }) {
 }
 const chLabel = (ch: Channel) => (ch === "call" ? t("Call") : ch === "sms" ? t("Text") : t("Email"));
 
+function AddrEdit({ value, prefix, placeholder, onSave }: { value: string; prefix: string; placeholder: string; onSave: (v: string) => void }) {
+  const [v, setV] = useState(value);
+  const commit = () => {
+    const x = v.trim();
+    if (x !== value) onSave(x);
+  };
+  return (
+    <span className="addr-edit">
+      {prefix && <span className="addr-prefix">{prefix}</span>}
+      <input value={v} placeholder={placeholder} onChange={(e) => setV(e.target.value)} onBlur={commit} onKeyDown={(e) => e.key === "Enter" && (e.currentTarget.blur())} />
+    </span>
+  );
+}
+
 function DraftBody({
   crm,
   followUp,
@@ -740,7 +778,6 @@ function DraftBody({
   const copy = async () => {
     const ok = await copyText(channel === "sms" ? body : `Subject: ${subject}\n\n${body}`);
     setCopied(ok);
-    setSent(true);
     window.setTimeout(() => setCopied(false), 1800);
   };
 
@@ -811,15 +848,16 @@ function DraftBody({
       {!sent ? (
         <div className="stack">
           <div className="row wrap quiet-actions">
-            <Confirm label={t("Mark as done")} question={t("Mark this follow up as done?")} yes={t("Yes, done")} onYes={() => setSent(true)} />
-            <ChangeDate onPick={snooze} />
-            <Confirm label={t("They replied")} question={t("Mark as replied? This stops follow ups for this person.")} yes={t("Yes, they replied")} onYes={markReplied} />
+            <Confirm icon={<QIcon k="done" />} label={t("Mark as done")} question={t("Mark this follow up as done?")} yes={t("Yes, done")} onYes={() => setSent(true)} />
+            <ChangeDate icon={<QIcon k="date" />} onPick={snooze} />
+            <Confirm icon={<QIcon k="reply" />} label={t("They replied")} question={t("Mark as replied? This stops follow ups for this person.")} yes={t("Yes, they replied")} onYes={markReplied} />
             <a
               className="btn soft sm"
               target="_blank"
               rel="noreferrer"
               href={gcalHref(`${channel === "call" ? t("Call") : channel === "sms" ? t("Text") : t("Email")}: ${fullName(contact)}`, followUp.date, followUp.time)}
             >
+              <QIcon k="addcal" />
               {t("Add to calendar")}
             </a>
           </div>
@@ -828,23 +866,32 @@ function DraftBody({
             <button className={`ch-sms ${channel === "sms" ? "on" : ""}`} onClick={() => setChannel("sms")} aria-label={t("Text")} title={t("Text")}><ChIcon ch="sms" /></button>
             <button className={`ch-call ${channel === "call" ? "on" : ""}`} onClick={() => setChannel("call")} aria-label={t("Call")} title={t("Call")}><ChIcon ch="call" /></button>
           </div>
-          <div className="addr">
-            <div className="addr-row">
-              <span>{t("To")}</span>
-              <b>{channel === "email" ? contact.email || t("No email saved") : contact.phone ? `${contact.region === "US" ? "🇺🇸" : "🇨🇦"} +1 ${contact.phone}` : t("No phone saved")}</b>
+          <div className="field addr-field">
+            <span>{t("To")}</span>
+            <div className="addr-wrap">
+              <AddrEdit
+                key={channel === "email" ? "e" + contact.id : "p" + contact.id}
+                value={channel === "email" ? contact.email : contact.phone}
+                prefix={channel === "email" ? "" : `${contact.region === "US" ? "🇺🇸" : "🇨🇦"} +1`}
+                placeholder={channel === "email" ? t("Add email") : t("Add phone")}
+                onSave={(v) =>
+                  crm.setData((d) => ({
+                    ...d,
+                    contacts: d.contacts.map((c) => (c.id === contact.id ? { ...c, [channel === "email" ? "email" : "phone"]: v } : c)),
+                  }))
+                }
+              />
             </div>
           </div>
           {channel !== "call" && templates.length > 1 && (
-            <label className="field tpl-pick">
-              <select defaultValue="" onChange={(e) => e.target.value && applyTemplate(e.target.value)}>
-                <option value="">{t("Change template")}</option>
-                {templates.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <Pick
+              wide
+              label={t("Change template")}
+              value=""
+              placeholder={t("Change template")}
+              options={templates.map((x) => ({ value: x.id, text: x.name }))}
+              onChange={(id) => id && applyTemplate(id)}
+            />
           )}
           {channel === "email" && (
             <label className="field">
@@ -852,20 +899,18 @@ function DraftBody({
               <input value={subject} onChange={(e) => setSubject(e.target.value)} />
             </label>
           )}
-          <label className="field">
-            <span className="msg-label">
-              {channel === "call" ? t("Call notes") : t("Message")}
-              {channel !== "call" && (
-                <button type="button" className="copy-link" onClick={copy}>
-                  {copied ? t("Copied") : t("Copy message")}
-                </button>
-              )}
-            </span>
+          <div className="field">
+            <span className="msg-label">{channel === "call" ? t("Call notes") : t("Message")}</span>
             <textarea rows={6} value={body} onChange={(e) => setBody(e.target.value)} />
-          </label>
-          <div className="row end">
+          </div>
+          <div className="row end gap">
+            {channel !== "call" && (
+              <button type="button" className="btn soft sm" onClick={copy}>
+                {copied ? t("Copied") : t("Copy message")}
+              </button>
+            )}
             <button
-              className="btn"
+              className="btn sm"
               onClick={() => {
                 open();
                 setSent(true);
@@ -877,7 +922,7 @@ function DraftBody({
             </button>
           </div>
           {channel === "email" && !canEmail && (
-            <div className="hint warn">{t("This contact has no valid email yet. Add one on the contact page.")}</div>
+            <div className="hint warn">{t("Add a valid email in the To field.")}</div>
           )}
         </div>
       ) : (
@@ -916,7 +961,6 @@ function FollowRow({ crm, f, on, onPick }: { crm: CRM; f: FollowUp; on: boolean;
   const contact = crm.data.contacts.find((c) => c.id === f.contactId);
   if (!contact) return null;
   const overdue = f.status === "pending" && diffDays(f.date, todayISO()) < 0;
-  const last = contact.history[0];
   return (
     <button className={`rowsel ${on ? "on" : ""}`} onClick={onPick}>
       <span className="rs-main">
@@ -925,17 +969,11 @@ function FollowRow({ crm, f, on, onPick }: { crm: CRM; f: FollowUp; on: boolean;
           <span className="flag">{contact.region === "US" ? "🇺🇸" : "🇨🇦"}</span>
           <span className={`chtag ch-${f.channel}`} title={chLabel(f.channel)}><ChIcon ch={f.channel} size={14} /></span>
         </span>
-        <span className="rs-sub">{contact.company || contact.email || t("No company")}</span>
         {[contact.city, contact.buildingUse, contact.size].filter(Boolean).length > 0 && (
           <span className="rs-sub">{[contact.city, contact.buildingUse, contact.size].filter(Boolean).join(" · ")}</span>
         )}
-        {last && (
-          <span className="rs-last">
-            {last.text}
-          </span>
-        )}
       </span>
-      <span className={`due ${overdue ? "late" : ""}`}>{f.status === "done" ? t("Completed") : f.status === "cancelled" ? t("Cancelled") : dueLabel(f.date)}</span>
+      <span className={`due ${overdue ? "late" : ""}`}>{f.status === "done" ? t("Completed") : f.status === "cancelled" ? t("Cancelled") : overdue ? dueLabel(f.date) : ""}</span>
     </button>
   );
 }
@@ -1230,7 +1268,7 @@ function Contacts({ crm, selectedId }: { crm: CRM; selectedId?: string }) {
                 </span>
                 <span className="pr-sub pr-hide">{c.email}</span>
                 <span className="pr-sub pr-hide">{c.phone ? `${c.region === "US" ? "🇺🇸" : "🇨🇦"} +1 ${c.phone}` : ""}</span>
-                <span className="pr-date">{c.replied ? t("Replied") : n ? dueLabel(n.date) : t("No follow up")}</span>
+                <span className="pr-date">{c.replied ? t("Replied") : n ? followLabel(n.date) : t("No follow up")}</span>
               </Link>
             );
           })}
@@ -1386,6 +1424,7 @@ function ContactPage({ crm, embedded }: { crm: CRM; embedded?: boolean }) {
 
   const schedule = (days: number) => {
     flash();
+    log(t("Next follow up set for {date}", { date: fmtDate(addDays(todayISO(), days)) }));
     setData((d) => {
       const date = addDays(todayISO(), days);
       const existing = d.followUps.find((f) => f.contactId === contact.id && f.status === "pending");
@@ -1410,12 +1449,20 @@ function ContactPage({ crm, embedded }: { crm: CRM; embedded?: boolean }) {
       };
     });
 
-  const stop = () =>
+  const stop = () => {
+    log(t("Stopped following up"));
     setData((d) => ({
       ...d,
       followUps: d.followUps.map((f) =>
         f.contactId === contact.id && f.status === "pending" ? { ...f, status: "cancelled" as const } : f,
       ),
+    }));
+  };
+
+  const log = (text: string) =>
+    setData((d) => ({
+      ...d,
+      contacts: d.contacts.map((c) => (c.id === contact.id ? { ...c, history: [{ id: uid(), date: todayISO(), text }, ...c.history] } : c)),
     }));
 
   const addNote = () => {
@@ -1453,7 +1500,7 @@ function ContactPage({ crm, embedded }: { crm: CRM; embedded?: boolean }) {
           <div className="label">{t("Next follow up")}</div>
           <div className="big">
             {contact.replied && !next ? t("They replied") : next ? `${fmtDate(next.date)}` : t("None scheduled")}
-            {next && <span className="nb-rel">{dueLabel(next.date)}</span>}
+            {next && relLabel(next.date) && <span className="nb-rel">{relLabel(next.date)}</span>}
             {flashed && <span className="nb-rel">{t("Saved")}</span>}
           </div>
         </div>
@@ -1478,6 +1525,13 @@ function ContactPage({ crm, embedded }: { crm: CRM; embedded?: boolean }) {
 
       <section className="panel">
         <h3>{t("Contact log")}</h3>
+        <div className="chips log-quick">
+          {["Called", "Left voicemail", "Texted", "Emailed", "Met in person"].map((x) => (
+            <button type="button" key={x} className="chip" onClick={() => setNote(t(x))}>
+              {t(x)}
+            </button>
+          ))}
+        </div>
         <div className="row gap">
           <input
             className="grow"
@@ -1495,7 +1549,8 @@ function ContactPage({ crm, embedded }: { crm: CRM; embedded?: boolean }) {
           {contact.history.map((h) => (
             <div key={h.id} className="h-row">
               <span className="h-date">{fmtDate(h.date)}</span>
-              <span>{h.text}</span>
+              <span className="grow">{h.text}</span>
+              <Confirm plain down label={t("Delete")} question={t("Delete this entry?")} yes={t("Delete")} onYes={() => patch({ history: contact.history.filter((e) => e.id !== h.id) })} />
             </div>
           ))}
         </div>
@@ -1611,7 +1666,7 @@ function NewFollowUp({ crm, date, onClose }: { crm: CRM; date: string; onClose: 
   );
 }
 
-function Pick({ label, value, options, onChange }: { label: string; value: number; options: { value: number; text: string }[]; onChange: (v: number) => void }) {
+function Pick<V extends string | number>({ label, value, options, onChange, placeholder, wide }: { label: string; value: V; options: { value: V; text: string }[]; onChange: (v: V) => void; placeholder?: string; wide?: boolean }) {
   const [openMenu, setOpenMenu] = useState(false);
   useEffect(() => {
     if (!openMenu) return;
@@ -1622,9 +1677,9 @@ function Pick({ label, value, options, onChange }: { label: string; value: numbe
   const cur = options.find((o) => o.value === value);
   const menuRef = (el: HTMLDivElement | null) => el?.querySelector<HTMLElement>(".on")?.scrollIntoView({ block: "nearest" });
   return (
-    <div className="pick" onClick={(e) => e.stopPropagation()}>
+    <div className={`pick ${wide ? "wide" : ""}`} onClick={(e) => e.stopPropagation()}>
       <button type="button" className="cal-select" aria-label={label} aria-expanded={openMenu} onClick={() => setOpenMenu((v) => !v)}>
-        {cur?.text}
+        {cur?.text ?? placeholder}
       </button>
       {openMenu && (
         <div className="pick-menu" role="listbox" ref={menuRef}>
@@ -1656,6 +1711,11 @@ const calDate = (w: number, d: number) => {
   return { y: dt.getUTCFullYear(), m: dt.getUTCMonth(), n: dt.getUTCDate() };
 };
 const weekOfMonth = (y: number, m: number) => Math.max(0, Math.floor((Date.UTC(y, m, 1) - CAL_START) / (7 * 864e5)));
+const weeksOfMonth = (y: number, m: number) => {
+  const first = new Date(Date.UTC(y, m, 1)).getUTCDay();
+  const dim = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  return Math.ceil((first + dim) / 7);
+};
 
 function Schedule({ crm }: { crm: CRM }) {
   const { data, setData } = crm;
@@ -1673,22 +1733,34 @@ function Schedule({ crm }: { crm: CRM }) {
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const fromScroll = useRef(false);
-  const rowH = () => {
-    const w = scrollRef.current?.querySelector(".cal-week") as HTMLElement | null;
-    return w ? w.offsetHeight + 3 : 99;
-  };
-  useEffect(() => {
-    if (fromScroll.current) {
-      fromScroll.current = false;
-      return;
-    }
-    const el = scrollRef.current;
-    if (el) el.scrollTop = weekOfMonth(cursor.y, cursor.m) * rowH();
-  }, [cursor.y, cursor.m]);
-  const onCalScroll = () => {
+  const [calH, setCalH] = useState(0);
+  const rh = calH ? calH / weeksOfMonth(cursor.y, cursor.m) : 96;
+  const lastRh = useRef(rh);
+  useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const idx = Math.min(CAL_WEEKS - 1, Math.round(el.scrollTop / rowH()) + 1);
+    const measure = () => setCalH(el.clientHeight);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !calH) return;
+    if (fromScroll.current) {
+      fromScroll.current = false;
+      el.scrollTop = (el.scrollTop / lastRh.current) * rh;
+    } else {
+      el.scrollTop = weekOfMonth(cursor.y, cursor.m) * rh;
+    }
+    lastRh.current = rh;
+  }, [cursor.y, cursor.m, calH]);
+  const snapTimer = useRef<number | undefined>(undefined);
+  const onCalScroll = () => {
+    const el = scrollRef.current;
+    if (!el || !calH) return;
+    const idx = Math.max(0, Math.min(CAL_WEEKS - 1, Math.round(el.scrollTop / lastRh.current) + 1));
     const { y, m } = calDate(idx, 3);
     if (y !== cursor.y || m !== cursor.m) {
       fromScroll.current = true;
@@ -1758,8 +1830,15 @@ function Schedule({ crm }: { crm: CRM }) {
             <button
               className="btn soft"
               onClick={() => {
-                setCursor({ y: Number(today.slice(0, 4)), m: Number(today.slice(5, 7)) - 1 });
+                const ty = Number(today.slice(0, 4)), tm = Number(today.slice(5, 7)) - 1;
+                fromScroll.current = false;
+                setCursor({ y: ty, m: tm });
                 setSelected(today);
+                const el = scrollRef.current;
+                if (el && calH) {
+                  lastRh.current = calH / weeksOfMonth(ty, tm);
+                  el.scrollTop = weekOfMonth(ty, tm) * lastRh.current;
+                }
               }}
             >
               {t("Today")}
@@ -1779,38 +1858,41 @@ function Schedule({ crm }: { crm: CRM }) {
             </div>
           ))}
         </div>
-        <div className="cal-scroll" ref={scrollRef} onScroll={onCalScroll}>
-          {Array.from({ length: CAL_WEEKS }, (_, w) => (
-            <div key={w} className="cal-week">
-              {Array.from({ length: 7 }, (_, d) => {
-                const { y, m, n } = calDate(w, d);
-                const iso = isoOf(y, m, n);
-                const items = byDay(iso);
-                const shown = items.length > 3 ? 2 : items.length;
-                const other = y !== cursor.y || m !== cursor.m;
-                return (
-                  <button
-                    key={iso}
-                    className={`cal-cell ${iso === today ? "today" : ""} ${iso === selected ? "sel" : ""} ${other ? "other" : ""}`}
-                    onClick={() => setSelected(iso)}
-                  >
-                    <span className="cal-num">{n === 1 ? (currentLang === "zh" ? `${m + 1}月1日` : `${new Intl.DateTimeFormat("en-CA", { month: "short", timeZone: "UTC" }).format(new Date(Date.UTC(2000, m, 1)))} 1`) : n}</span>
-                    <span className="cal-names">
-                      {items.slice(0, shown).map((f) => {
-                        const c = data.contacts.find((x) => x.id === f.contactId);
-                        return (
-                          <span key={f.id} className={`cal-name ${f.status !== "pending" ? "done" : iso < today ? "late" : ""}`}>
-                            {c ? fullName(c) : ""}
-                          </span>
-                        );
-                      })}
-                      {items.length > 3 && <span className="cal-more">+{items.length - 2}</span>}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          ))}
+        <div className="cal-scroll" ref={scrollRef} onScroll={onCalScroll} style={{ ["--rh" as string]: `${rh}px` }}>
+          {Array.from({ length: CAL_WEEKS }, (_, w) => {
+            const snap = calDate(w, 0).n <= 7 && Array.from({ length: 7 }, (_, d) => calDate(w, d).n).includes(1);
+            return (
+              <div key={w} className={`cal-week ${snap ? "snap" : ""}`}>
+                {Array.from({ length: 7 }, (_, d) => {
+                  const { y, m, n } = calDate(w, d);
+                  const iso = isoOf(y, m, n);
+                  const items = byDay(iso);
+                  const shown = items.length > 3 ? 2 : items.length;
+                  const other = y !== cursor.y || m !== cursor.m;
+                  return (
+                    <button
+                      key={iso}
+                      className={`cal-cell ${iso === today ? "today" : ""} ${iso === selected ? "sel" : ""} ${other ? "other" : ""}`}
+                      onClick={() => setSelected(iso)}
+                    >
+                      <span className="cal-num">{n === 1 ? (currentLang === "zh" ? `${m + 1}月1日` : `${new Intl.DateTimeFormat("en-CA", { month: "short", timeZone: "UTC" }).format(new Date(Date.UTC(2000, m, 1)))} 1`) : n}</span>
+                      <span className="cal-names">
+                        {items.slice(0, shown).map((f) => {
+                          const c = data.contacts.find((x) => x.id === f.contactId);
+                          return (
+                            <span key={f.id} className={`cal-name ${f.status !== "pending" ? "done" : iso < today ? "late" : ""}`}>
+                              {c ? fullName(c) : ""}
+                            </span>
+                          );
+                        })}
+                        {items.length > 3 && <span className="cal-more">+{items.length - 2}</span>}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            );
+          })}
         </div>
       </section>
 
@@ -1959,7 +2041,7 @@ function Templates({ crm }: { crm: CRM }) {
 
 /* ---------- Profile ---------- */
 
-function Profile({ crm }: { crm: CRM }) {
+function Profile({ crm, lang, onLang }: { crm: CRM; lang: Lang; onLang: (l: Lang) => void }) {
   const { data, setData } = crm;
   const o = data.owner;
   const [d, setD] = useState(o);
@@ -1989,10 +2071,6 @@ function Profile({ crm }: { crm: CRM }) {
               <span>{t("Company")}</span>
               <input value={d.company} onChange={set("company")} />
             </label>
-            <label className="field">
-              <span>{t("Website")}</span>
-              <input value={d.site} onChange={set("site")} />
-            </label>
           </div>
           <div className="grid3">
             <label className="field">
@@ -2008,6 +2086,15 @@ function Profile({ crm }: { crm: CRM }) {
               <div className="phone"><span className="cc">🇺🇸</span><input type="tel" placeholder="+1" value={d.usPhone} onChange={set("usPhone")} /></div>
             </div>
           </div>
+          {HAS_ZH && (
+            <div className="field">
+              <span>{t("Language")}</span>
+              <div className="chips">
+                <button type="button" className={`chip ${lang === "en" ? "on" : ""}`} onClick={() => onLang("en")}>English</button>
+                <button type="button" className={`chip ${lang === "zh" ? "on" : ""}`} onClick={() => onLang("zh")}>{lang === "zh" ? "中文" : "Chinese"}</button>
+              </div>
+            </div>
+          )}
           <SaveBar
             dirty={dirty}
             saved={saved}
@@ -2018,6 +2105,9 @@ function Profile({ crm }: { crm: CRM }) {
           />
         </div>
       </section>
+      <footer className="credit">
+        <a href="https://wanshulu.com" target="_blank" rel="noreferrer">Design by Wanshu Lu</a>
+      </footer>
     </>
   );
 }
@@ -2044,9 +2134,10 @@ function Shell() {
   return (
     <div className="app" key={lang}>
       <nav className="top">
-        <Link to="/" className="brand">
-          <span>Future Buildings</span>
-        </Link>
+        <div className="brand">
+          <a href="https://futurebuildings.com/" target="_blank" rel="noreferrer">Future Buildings</a>
+          <a href="https://torosteelbuildings.com/" target="_blank" rel="noreferrer" className="brand2">Toro Steel</a>
+        </div>
         <Clock />
         <div className="tabs">
           <NavLink to="/" end>
@@ -2066,11 +2157,6 @@ function Shell() {
             <Icon name="profile" />
             <span>{t("Profile")}</span>
           </NavLink>
-          {HAS_ZH && (
-            <button className="lang" onClick={() => pickLang(lang === "zh" ? "en" : "zh")}>
-              {lang === "zh" ? "EN" : "中文"}
-            </button>
-          )}
         </div>
       </nav>
       <main className="main">
@@ -2079,13 +2165,10 @@ function Shell() {
           <Route path="/contacts/:id?" element={<ContactsLayout crm={crm} />} />
           
           <Route path="/templates" element={<Templates crm={crm} />} />
-          <Route path="/profile" element={<Profile crm={crm} />} />
+          <Route path="/profile" element={<Profile crm={crm} lang={lang} onLang={pickLang} />} />
           <Route path="*" element={<Today crm={crm} />} />
         </Routes>
       </main>
-      <footer className="credit">
-        <a href="https://wanshulu.com" target="_blank" rel="noreferrer">Design by Wanshu Lu</a>
-      </footer>
     </div>
   );
 }
