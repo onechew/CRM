@@ -2147,6 +2147,15 @@ function Profile({ crm, lang, onLang }: { crm: CRM; lang: Lang; onLang: (l: Lang
           />
         </div>
       </section>
+      <section className="panel links-panel">
+        <div className="field">
+          <span>{t("Company websites")}</span>
+          <div className="chips">
+            <a className="chip" href="https://futurebuildings.com/" target="_blank" rel="noreferrer">futurebuildings.com</a>
+            <a className="chip" href="https://torosteelbuildings.com/" target="_blank" rel="noreferrer">torosteelbuildings.com</a>
+          </div>
+        </div>
+      </section>
       <footer className="credit">
         <a href="https://wanshulu.com" target="_blank" rel="noreferrer">Design by Wanshu Lu</a>
       </footer>
