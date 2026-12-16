@@ -87,6 +87,7 @@ type CRMData = {
   followUps: FollowUp[];
   templates: MessageTemplate[];
   notice: string;
+  demoDay?: string;
 };
 
 type StoredCRMData = Omit<CRMData, "version" | "followUps"> & {
@@ -414,7 +415,73 @@ function sanitizeCRM(raw: unknown): CRMData {
     followUps,
     templates: templates.length ? templates : initialData.templates,
     notice: typeof parsed.notice === "string" ? parsed.notice : "",
+    demoDay: typeof parsed.demoDay === "string" ? parsed.demoDay : undefined,
   };
+}
+
+
+/* ---------- Sample data (shown until cleared) ---------- */
+
+function makeDemo(base: CRMData): CRMData {
+  const today = todayISO();
+  const now = new Date().toISOString();
+  const P: [string, string, string, string, Region][] = [
+    ["Maria", "Lopez", "Northline Logistics", "maria@northline.example", "CA"],
+    ["David", "Chen", "Harbor Storage", "david@harbor.example", "US"],
+    ["Priya", "Shah", "Kestrel Farms", "priya@kestrel.example", "US"],
+    ["Tom", "Reid", "Reid Auto Group", "tom@reid.example", "CA"],
+    ["Sarah", "Miller", "Prairie Equipment", "sarah@prairie.example", "US"],
+    ["Luc", "Tremblay", "Tremblay Agri", "luc@tremblay.example", "CA"],
+    ["Jessica", "Brown", "Summit Fitness", "jessica@summit.example", "US"],
+    ["Ahmed", "Khan", "Khan Logistics", "ahmed@khan.example", "CA"],
+    ["Emily", "Davis", "Lakeside Storage", "emily@lakeside.example", "US"],
+    ["Marc", "Gagnon", "Gagnon Motors", "marc@gagnon.example", "CA"],
+    ["Chris", "Johnson", "Redline Warehousing", "chris@redline.example", "US"],
+    ["Nina", "Patel", "Patel Builders", "nina@patelbuilders.example", "CA"],
+  ];
+  const contacts: Contact[] = P.map((p, i) => ({
+    id: `demo${i}`,
+    firstName: p[0],
+    lastName: p[1],
+    company: p[2],
+    phone: "",
+    email: p[3],
+    region: p[4],
+    city: "",
+    buildingUse: "",
+    size: "",
+    notes: "",
+    replied: false,
+    createdAt: now,
+    updatedAt: now,
+    history: [{ id: `dh${i}`, date: addDays(today, -8), text: `${t("Emailed")}: ${p[2]}` }],
+  }));
+  const channels: Channel[] = ["email", "sms", "call", "email", "email", "sms"];
+  const times = ["09:00", "10:30", "13:00", "14:30", "16:00"];
+  const offsets = [-3, 0, 0, 0, 0, 0, -1, -2, 1, 2, 3, 4, 5, 7];
+  for (let q = -30; q <= 150; q++) if (q !== 0 && !offsets.includes(q)) offsets.push(q);
+  [165, 180, 195, 210, 230, 250, 270, 300, 330, 360, 390].forEach((v) => offsets.push(v));
+  const followUps: FollowUp[] = offsets.map((o, k) => {
+    const i = (k * 7 + 3) % P.length;
+    const p = P[i];
+    const ch = channels[k % channels.length];
+    return {
+      id: `demof${k}`,
+      contactId: `demo${i}`,
+      channel: ch,
+      date: addDays(today, o),
+      time: times[k % times.length],
+      status: o < -3 ? (k % 4 ? "done" : "cancelled") : "pending",
+      subject: ch === "email" ? `Building options for ${p[2]}` : "",
+      draft:
+        ch === "email"
+          ? `Hi ${p[0]},\n\nThank you for your interest in Future Buildings. I’m reaching out to learn more about what ${p[2]} needs and to help you review the right building options.\n\nWould you have 10 minutes for a quick call this week?\n\nJosh Schwartz\nFuture Buildings Inc.`
+          : ch === "sms"
+            ? `Hi ${p[0]}, it’s Josh from Future Buildings. Just checking in on the building options for ${p[2]}. Is now a good time to chat?`
+            : `Call ${p[0]} to review the quote for ${p[2]}.`,
+    };
+  });
+  return { ...base, contacts, followUps, demoDay: today };
 }
 
 const STORE_KEY = "future-buildings-crm-v2";
@@ -423,9 +490,11 @@ function useCRM() {
   const [data, setData] = useState<CRMData>(() => {
     try {
       const saved = localStorage.getItem(STORE_KEY);
-      return saved ? sanitizeCRM(JSON.parse(saved)) : initialData;
+      if (!saved) return makeDemo(initialData);
+      const d = sanitizeCRM(JSON.parse(saved));
+      return d.demoDay && d.demoDay !== todayISO() ? makeDemo(d) : d;
     } catch {
-      return initialData;
+      return makeDemo(initialData);
     }
   });
   useEffect(() => {
@@ -2159,6 +2228,19 @@ function Shell() {
           </NavLink>
         </div>
       </nav>
+      {data.demoDay && (
+        <div className="demo-bar">
+          <span>{t("Sample data")}</span>
+          <Confirm
+            plain
+            down
+            label={t("Clear sample data")}
+            question={t("Remove all sample contacts and follow ups and start with your own?")}
+            yes={t("Clear all")}
+            onYes={() => setData((d) => ({ ...d, contacts: [], followUps: [], demoDay: undefined }))}
+          />
+        </div>
+      )}
       <main className="main">
         <Routes>
           <Route path="/" element={<Schedule crm={crm} />} />

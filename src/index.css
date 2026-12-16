@@ -1818,3 +1818,7 @@ button.on, .filters button, .region-filter button { font-size: 14px; }
 .rowsel .rs-name .chtag { flex: none; }
 .rowsel { gap: 10px; }
 @media (min-width: 1001px) { .sched { grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); } .daysplit { grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.2fr); } }
+.demo-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 12px 32px 0; padding: 8px 8px 8px 16px; background: #fff; border-radius: 8px; font-size: 14px; color: var(--ink); }
+.demo-bar .btn { padding: 6px 12px; font-size: 13px; }
+.demo-bar { margin: 8px 32px 0; padding: 4px 4px 4px 16px; }
+@media (min-width: 1001px) { .demo-bar + .main .sched { height: calc(100vh - 226px); } }
